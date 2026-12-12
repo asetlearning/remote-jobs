@@ -2,7 +2,8 @@
 """rjob — run heavy jobs on a remote host from the agent VM.
 
     rjob [--host H] [--project P] COMMAND ...
-    rjob submit JOB.toml [--dry-run] [--no-start]  place, ship code + inputs, queue the job; prints job id
+    rjob submit JOB.toml [--dry-run] [--no-start] [--idempotency-key KEY]
+                                                   place, ship code + inputs, queue the job; prints job id
     rjob status ID | logs ID [N] | cancel ID | provenance ID
     rjob wait ID [--interval S]                    block until the job is finished; exit 0 iff done
     rjob fetch ID [--dest DIR] [--include GLOB]... [--start]
@@ -39,6 +40,13 @@ rjob may start, with their provider and instance (docs/power.md). The client onl
 state and starts; stops are decided by the host's autostop (request-stop), so a busy
 host is never stopped through rjob. Only submit starts a host by itself; fetch --start
 and rjob power start do it on request.
+Idempotency: with --idempotency-key, a retry of the same submit (same key, same resolved
+spec) prints the existing job id, whatever its state, and starts nothing; the same key
+with another spec is refused with exit 3. The key goes to the host with the job; the
+client pins key -> host in ~/.local/state/rjob/keys/ before it submits, so a retry goes
+to the same host; without a pin it asks the reachable project hosts. Keys: letters,
+digits and ._:- (first a letter or digit), at most 128 chars, unique per host; a key
+is free again after `rjob cleanup job ID`. Hosts need a run_job.py with find-key.
 $RJOB_SSH overrides the ssh command (tests).
 Local record of submitted jobs: ~/.local/state/rjob/jobs.jsonl.
 Python 3.11+ standard library only.
@@ -79,6 +87,8 @@ POWER_CONFIG = Path(os.environ.get("RJOB_POWER_CONFIG", Path.home() / ".config/r
 POWER_POLL = float(os.environ.get("RJOB_POWER_POLL", 10))   # seconds between cloud-state polls (tests: less)
 START_TIMEOUT = 600   # seconds from a start until the runner accepts jobs
 PROVIDERS = Path(__file__).resolve().parents[1] / "host/power"   # providers/ shared with the host watchdog
+RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (host/run_job.py has the same)
+EXIT_CONFLICT = 3   # idempotency key already used with another spec: retrying cannot help
 
 
 def die(msg: str, code: int = 2):
@@ -420,7 +430,10 @@ def job_host(a) -> str:
 
 # ------------------------------------------------------------------ commands
 
-def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str, dry: bool) -> tuple[dict, Path]:
+def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str | None, dry: bool,
+                local: bool = False) -> tuple[dict, Path]:
+    """The job as the host will get it. dry: ship nothing; local (with dry): data refs are
+    the local files' sha256 instead of "dry-run", as a real submit would record them."""
     base = spec_path.parent
     job = {"name": spec.get("name", spec_path.stem), "resources": spec.get("resources", {}),
            "run": dict(spec["run"])}
@@ -453,7 +466,7 @@ def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str, dry: bool) -
     for dest, src in spec.get("data", {}).items():
         p = Path(os.path.expanduser(src))
         p = p if p.is_absolute() else (base / p)
-        data[dest] = "dry-run" if dry else put_data(host, p)
+        data[dest] = (f"sha256:{sha256(p)}" if local else "dry-run") if dry else put_data(host, p)
     if data:
         job["data"] = data
     runs = spec.get("runs_dir")
@@ -469,7 +482,16 @@ def cmd_submit(a) -> None:
         spec_path = spec_path / "job.toml"
     spec = tomllib.loads(spec_path.read_text())
     proj = load_project(a.project, spec_path.parent, spec)
+    if a.idempotency_key is not None:
+        keyed_submit(a, spec_path, spec, proj)
+        return
     host, why, cold = choose_host(a, spec, proj)
+    submit_on(a, spec_path, spec, proj, host, why, cold)
+
+
+def submit_on(a, spec_path: Path, spec: dict, proj: dict, host: str | None, why: str, cold: bool,
+              keyed: "KeyedSubmit | None" = None) -> None:
+    """Start the host if needed, ship code and inputs, queue the job, record it, print its id."""
     print(f"host: {host or 'none'} ({why})", file=sys.stderr)
     entry, res = host_entry(proj, host), spec.get("resources", {})
     if host and why.startswith(("--host", "$RJOB_HOST", "job.toml host")) and (limit := too_long(entry, res)):
@@ -484,6 +506,8 @@ def cmd_submit(a) -> None:
             die(f"{host} was started but cannot run this job: {why_not}; it stops itself when idle")
     elif cold:
         print(f"dry run: submit would start {host}", file=sys.stderr)
+    if keyed and not a.dry_run and keyed.ask_host(host, rate):  # the host already has the job
+        return
     job, base = resolve_job(spec_path, spec, proj, host, a.dry_run)
     if a.dry_run:
         print(json.dumps(job, indent=2))
@@ -498,6 +522,11 @@ def cmd_submit(a) -> None:
             if not (base / f).is_file():
                 die(f"run.files entry {f} not found next to {spec_path}")
             tar.add(base / f, arcname=f, recursive=False)
+    if keyed:
+        job_id = submit_payload(host, buf.getvalue(), managed, rate, keyed.key, keyed.refused)
+        keyed.done(job_id, host, spec_path, rate, job)
+        print(job_id)
+        return
     job_id = submit_payload(host, buf.getvalue(), managed, rate)
     STATE.mkdir(parents=True, exist_ok=True)
     with open(STATE / "jobs.jsonl", "a") as fh:
@@ -516,17 +545,205 @@ def unfit_after_start(host: str, res: dict) -> str | None:
     return None
 
 
-def submit_payload(host: str, payload: bytes, managed: bool, rate: float) -> str:
+def submit_payload(host: str, payload: bytes, managed: bool, rate: float,
+                   key: str | None = None, refused=None) -> str:
     """Queue the job; an on-demand host that began to stop after it was checked refuses
-    with "host is stopping": wait for the stop, start it again and resubmit once."""
-    p = subprocess.run(ssh_cmd(host, ["submit"]), input=payload, capture_output=True)
+    with "host is stopping": wait for the stop, start it again and resubmit once.
+    With a key the host returns the key's existing job instead of queueing a new one;
+    refused() runs when the host answered that it queued nothing."""
+    words = ["submit"] + ([key] if key else [])
+    p = subprocess.run(ssh_cmd(host, words), input=payload, capture_output=True)
     if p.returncode != 0 and managed and b"host is stopping" in p.stderr:
         print(f"{host} began to stop; starting it again", file=sys.stderr)
         power_start(host, rate, True, START_TIMEOUT)
-        p = subprocess.run(ssh_cmd(host, ["submit"]), input=payload, capture_output=True)
+        p = subprocess.run(ssh_cmd(host, words), input=payload, capture_output=True)
+    if p.returncode != 0 and key:
+        if b"idempotency key conflict" in p.stderr:
+            die(f"submit refused: {p.stderr.decode(errors='replace').strip()}", EXIT_CONFLICT)
+        if p.returncode == 2 and p.stderr.startswith(b"error:") and refused:  # the runner's UserError
+            refused()
     if p.returncode != 0:
         remote_failed(host, ["submit"], p)
     return p.stdout.decode().strip()
+
+
+# --------------------------------------------------------------- idempotency
+
+def spec_fingerprint(job: dict, files: dict) -> str:
+    """Identity of a job spec for idempotency keys; the same function as host/run_job.py."""
+    j = json.loads(json.dumps(job))
+    (j.get("code") or {}).pop("branch", None)
+    blob = json.dumps({"job": j, "files": files}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def find_key(host: str, key: str) -> tuple[str, dict]:
+    """("found", record) | ("none", {}) | ("unsupported", {}) (runner without find-key)
+    | ("unreachable", {}) for an idempotency key on a host."""
+    p = subprocess.run(ssh_cmd(host, ["find-key", key]), stdin=subprocess.DEVNULL, capture_output=True)
+    if p.returncode == 0:
+        try:
+            rec = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            return "unreachable", {}
+        return ("found", rec) if rec.get("id") else ("none", {})
+    if p.returncode == 2 and b"usage:" in p.stderr:
+        return "unsupported", {}
+    return "unreachable", {}
+
+
+def explicit_host(a, spec: dict) -> tuple[str | None, str]:
+    for value, src in ((a.host, "--host"), (os.environ.get("RJOB_HOST"), "$RJOB_HOST"),
+                       (spec.get("host"), "job.toml host")):
+        if value:
+            return value, src
+    return None, ""
+
+
+class KeyedSubmit:
+    """State of one `rjob submit --idempotency-key`: the local pin STATE/keys/<sha256(key)>.json
+    = {key, fingerprint, host, id}, written before anything is shipped, so a retry after a
+    crash or a lost response goes to the same host."""
+
+    def __init__(self, key: str, fingerprint: str, dry: bool, spec_path: Path, job: dict):
+        self.key, self.fingerprint, self.dry = key, fingerprint, dry
+        self.spec_path, self.job = spec_path, job
+        self.fresh = True   # no pin before this run: nothing of it was sent anywhere
+        self.pin_path = STATE / "keys" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    def pin(self) -> dict | None:
+        try:
+            return json.loads(self.pin_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+
+    def write_pin(self, host: str, job_id: str | None, fingerprint: str | None = None) -> None:
+        if self.dry:
+            return
+        tmp = self.pin_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"key": self.key, "fingerprint": fingerprint or self.fingerprint,
+                                   "host": host, "id": job_id,
+                                   "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}))
+        os.replace(tmp, self.pin_path)
+
+    def refused(self) -> None:
+        """The host queued nothing: forget the pin, so a retry places the job afresh."""
+        if not self.dry:
+            self.pin_path.unlink(missing_ok=True)
+
+    def existing(self, host: str, job_id: str, fingerprint: str, state: str, rate: float) -> None:
+        """The key already names a job: print its id, or refuse a different spec."""
+        self.write_pin(host, job_id, fingerprint)
+        if fingerprint != self.fingerprint:
+            die(f"idempotency key conflict: {self.key} is job {job_id} on {host} with another spec",
+                EXIT_CONFLICT)
+        if self.dry:
+            print(f"dry run: idempotency key {self.key} is job {job_id} ({state}) on {host}; "
+                  f"submit would return it", file=sys.stderr)
+        else:
+            self.record(job_id, host, self.spec_path, rate, self.job)
+            print(f"idempotency key {self.key}: existing job {job_id} ({state}) on {host}; nothing started",
+                  file=sys.stderr)
+        print(job_id)
+
+    def ask_host(self, host: str, rate: float) -> bool:
+        """Before shipping: does the chosen host already have the key's job? Refuses a runner
+        without keys before anything is sent. True when the job was found (and printed)."""
+        status, rec = find_key(host, self.key)
+        if status == "unsupported":
+            self.refused()
+            die(f"{host} runs a run_job.py without idempotency keys; re-run host/install.sh there "
+                f"(nothing submitted)")
+        if status == "unreachable":
+            if self.fresh:
+                self.refused()
+            die(f"cannot ask {host} for idempotency key {self.key}; nothing submitted, retry later")
+        if status == "found":
+            self.existing(host, rec["id"], rec.get("fingerprint", ""), rec.get("state", "?"), rate)
+            return True
+        return False
+
+    def done(self, job_id: str, host: str, spec_path: Path, rate: float, job: dict) -> None:
+        self.record(job_id, host, spec_path, rate, job)
+        self.write_pin(host, job_id)
+
+    def record(self, job_id: str, host: str, spec_path: Path, rate: float, job: dict) -> None:
+        """Append to jobs.jsonl unless the id is there already (rjob cost must not count it twice)."""
+        if local_record(job_id):
+            return
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "jobs.jsonl", "a") as fh:
+            fh.write(json.dumps({"id": job_id, "host": host, "submitted": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                 "spec": str(spec_path.resolve()), "cost_per_hour": rate,
+                                 "job": job, "idempotency_key": self.key}) + "\n")
+
+
+def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
+    key = a.idempotency_key
+    if not RE_KEY.match(key):
+        die("--idempotency-key: letters, digits and ._:- (first a letter or digit), at most 128 chars")
+    job, base = resolve_job(spec_path, spec, proj, None, True, local=True)  # ships nothing
+    files = {}
+    for f in job["run"]["files"]:
+        if not (base / f).is_file():
+            die(f"run.files entry {f} not found next to {spec_path}")
+        files[f] = sha256(base / f)
+    ks = KeyedSubmit(key, spec_fingerprint(job, files), a.dry_run, spec_path, job)
+    pinned, src = explicit_host(a, spec)
+    if a.dry_run:
+        lock = contextlib.nullcontext()
+    else:
+        ks.pin_path.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(ks.pin_path.with_suffix(".lock"), "w")
+    with lock:
+        if not a.dry_run:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent retries on this VM, one at a time
+        pin = ks.pin()
+        ks.fresh = pin is None
+        if pin and pinned and pin["host"] != pinned:
+            die(f"idempotency key {key} was sent to {pin['host']}; {src} names {pinned}")
+        if pin and pin.get("id"):  # known job: answer without ssh, never start a host
+            rate = float(host_entry(proj, pin["host"]).get("cost_per_hour", 0))
+            ks.existing(pin["host"], pin["id"], pin["fingerprint"], "recorded", rate)
+            return
+        if pin:  # sent before, answer lost: only that host may have it
+            submit_on(a, spec_path, spec, proj, pin["host"], "idempotency key sent there before", False, ks)
+            return
+        found = probe_key(proj, key, pinned)
+        if found:
+            host, rec = found
+            if pinned and host != pinned:
+                die(f"idempotency key {key} is job {rec['id']} on {host}; {src} names {pinned}")
+            rate = float(host_entry(proj, host).get("cost_per_hour", 0))
+            ks.existing(host, rec["id"], rec.get("fingerprint", ""), rec.get("state", "?"), rate)
+            return
+        host, why, cold = choose_host(a, spec, proj)
+        if a.dry_run:
+            print(f"dry run: idempotency key {key} is new", file=sys.stderr)
+        elif host:
+            ks.write_pin(host, None)
+        submit_on(a, spec_path, spec, proj, host, why, cold, ks)
+
+
+def probe_key(proj: dict, key: str, pinned: str | None) -> tuple[str, dict] | None:
+    """(host, record) of the project host (or pinned host) that has the key. Stopped
+    on-demand hosts are not started for this; they and unreachable hosts are named."""
+    hosts = list(dict.fromkeys(([pinned] if pinned else []) + project_hosts(proj))) or ["mac"]
+
+    def ask(h):
+        if on_demand(proj, h) and (state := provider_state(h)) not in ("RUNNING",) and not state.startswith("error"):
+            return f"not asked ({state.lower()})", {}
+        return find_key(h, key)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+        answers = dict(zip(hosts, ex.map(ask, hosts)))
+    for h, (status, rec) in answers.items():
+        if status == "found":
+            return h, rec
+    missed = [f"{h}: {s}" for h, (s, _) in answers.items() if s not in ("none", "unsupported", "found")]
+    if missed:
+        print(f"warning: idempotency key {key} not checked on {'; '.join(missed)}; "
+              f"a job under this key there would not be found", file=sys.stderr)
+    return None
 
 
 def local_record(job_id: str) -> dict:
@@ -620,6 +837,13 @@ def cmd_cleanup(a) -> None:
     else:
         host = default_host(a)
     sys.stdout.buffer.write(remote(host, ["cleanup", a.what, a.arg]))
+    if a.what == "job":  # the host freed the job's idempotency key; forget the local pin too
+        for pin in (STATE / "keys").glob("*.json"):
+            try:
+                if json.loads(pin.read_text()).get("id") == a.arg:
+                    pin.unlink(missing_ok=True)
+            except (OSError, json.JSONDecodeError):
+                pass
 
 
 def all_hosts(a) -> list[str]:
@@ -861,6 +1085,8 @@ def main() -> None:
     sp.add_parser = lambda name, **kw: real_add(name, parents=[common], **kw)
     p = sp.add_parser("submit"); p.add_argument("spec"); p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-start", action="store_true", help="never start a stopped on-demand host")
+    p.add_argument("--idempotency-key", metavar="KEY",
+                   help="a retry with the same key and spec returns the existing job; another spec: exit 3")
     p.set_defaults(fn=cmd_submit)
     for name in ("status", "cancel", "provenance", "manifest"):
         p = sp.add_parser(name); p.add_argument("id"); p.set_defaults(fn=passthrough([name, "$id"], by_id=True))

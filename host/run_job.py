@@ -23,6 +23,7 @@ Layout under $RJOB_ROOT (default ~/rjob):
     data/<sha256>          content-addressed inputs (put-data)
     jobs/<id>/             job.json, bundle/, work/, state.json, log.txt, provenance.json, manifest.json
     locks/                 flock files
+    keys/<sha256(key)>.json  idempotency keys of `submit KEY`: {key, job_id, fingerprint, created}
     power/                 autostop state shared with the root watchdog (host/power/rjob-autostop):
                            last_activity, booted, hold, stop_requested, stopping
 
@@ -82,6 +83,7 @@ RE_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 RE_INT = re.compile(r"^[0-9]{1,6}$")
 GPU_DEVICES = ("mps", "cuda", "gpu", "auto")
 RE_RELPATH = re.compile(r"^(?!/)(?!.*(^|/)\.\.(/|$))[A-Za-z0-9._/+=@,-]{1,400}$")
+RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (client/rjob has the same)
 
 TERMINAL = {"done", "failed", "cancelled", "timeout", "dead"}
 ACTIVE = {"building", "running"}
@@ -89,7 +91,7 @@ ACTIVE = {"building", "running"}
 POWER = ROOT / "power"
 AUTOSTOP_STATUS = Path(os.environ.get("RJOB_AUTOSTOP_STATUS", "/var/lib/rjob-power/status.json"))
 AUTOSTOP_BIN = Path(os.environ.get("RJOB_AUTOSTOP_BIN", "/usr/local/lib/rjob-power/rjob-autostop"))
-NOT_ACTIVITY = {"info", "status", "list"}   # probes and polls do not keep a host awake
+NOT_ACTIVITY = {"info", "status", "list", "find-key"}   # probes and polls do not keep a host awake
 HOLD_MAX_HOURS = 12
 RE_HOURS = re.compile(r"^[0-9]{1,2}(\.[0-9]{1,2})?$")
 
@@ -125,7 +127,7 @@ def host_devices(cfg: dict) -> list[str]:
 
 
 def ensure_layout() -> None:
-    for sub in ("mirrors", "builds", "data", "jobs", "locks", "power"):
+    for sub in ("mirrors", "builds", "data", "jobs", "locks", "power", "keys"):
         (ROOT / sub).mkdir(parents=True, exist_ok=True)
 
 
@@ -737,8 +739,45 @@ def validate_job(job: dict) -> None:
             raise UserError(f"data {ref} not on host; run put-data first")
 
 
-def cmd_submit() -> None:
-    """stdin: tar.gz with job.json and the overlay files under bundle paths."""
+def spec_fingerprint(job: dict, files: dict) -> str:
+    """Identity of a job spec for idempotency keys: the resolved job (without the cosmetic
+    code.branch) and the sha256 of each overlay file. client/rjob computes the same."""
+    j = json.loads(json.dumps(job))
+    (j.get("code") or {}).pop("branch", None)
+    blob = json.dumps({"job": j, "files": files}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def key_path(key: str) -> Path:
+    if not RE_KEY.match(key):
+        raise UserError("bad idempotency key")
+    return ROOT / "keys" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+
+def key_record(key: str) -> dict | None:
+    """The key's record, or None (also when its job directory is gone)."""
+    rec = read_json(key_path(key))
+    if not rec or not RE_ID.match(str(rec.get("job_id", ""))) or not (ROOT / "jobs" / rec["job_id"]).is_dir():
+        return None
+    return rec
+
+
+def cmd_find_key(key: str) -> None:
+    """find-key <key>: {"id", "fingerprint", "state"} of the job submitted with this key, or {}."""
+    rec = key_record(key)
+    if rec is None:
+        print("{}")
+        return
+    st = job_state(ROOT / "jobs" / rec["job_id"])
+    print(json.dumps({"id": rec["job_id"], "fingerprint": rec["fingerprint"], "state": st["state"]}))
+
+
+def cmd_submit(key: str = "") -> None:
+    """stdin: tar.gz with job.json and the overlay files under bundle paths. With an
+    idempotency key, a key already recorded with the same spec returns its job id and
+    starts nothing; with another spec it is refused."""
+    if key:
+        key_path(key)  # validate before reading stdin
     job_id = time.strftime("%Y%m%d-%H%M%S-") + os.urandom(3).hex()
     d = ROOT / "jobs" / job_id
     bundle = d / "bundle"
@@ -763,13 +802,27 @@ def cmd_submit() -> None:
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         raise
+    fingerprint = None
+    if key:
+        fingerprint = spec_fingerprint(job, {p: sha256_file(bundle / p) for p in job["run"].get("files", [])})
     with flock("scheduler"):  # the autostop check holds it too: a job is queued before or refused after
+        if key and (rec := key_record(key)) is not None:  # a retry: start nothing, even while stopping
+            shutil.rmtree(d, ignore_errors=True)
+            if rec["fingerprint"] != fingerprint:
+                raise UserError(f"idempotency key conflict: {key} is job {rec['job_id']} with another spec")
+            print(rec["job_id"])
+            return
         if stopping():
             shutil.rmtree(d, ignore_errors=True)
             raise UserError("host is stopping; start it again, then resubmit")
         write_json(d / "job.json", job)
-        write_json(d / "state.json", {"state": "queued", "submitted": now(), "name": job.get("name", "")})
+        state = {"state": "queued", "submitted": now(), "name": job.get("name", "")}
+        if key:
+            state.update(idempotency_key=key, spec_fingerprint=fingerprint)
+        write_json(d / "state.json", state)
         (d / "log.txt").touch()
+        if key:
+            write_json(key_path(key), {"key": key, "job_id": job_id, "fingerprint": fingerprint, "created": now()})
     tick()
     print(job_id)
 
@@ -985,9 +1038,14 @@ def cmd_cleanup(target: str, arg: str = "") -> None:
     """cleanup job <id> | cleanup builds <days>  (builds unused for <days>, not in use)."""
     if target == "job":
         d = job_dir(arg)
-        if job_state(d)["state"] not in TERMINAL:
+        st = job_state(d)
+        if st["state"] not in TERMINAL:
             raise UserError("job is not finished")
-        shutil.rmtree(d)
+        with flock("scheduler"):  # the job and its idempotency key go together; the key is free again
+            shutil.rmtree(d)
+            key = st.get("idempotency_key")
+            if key and RE_KEY.match(key) and read_json(key_path(key), {}).get("job_id") == arg:
+                key_path(key).unlink(missing_ok=True)
         print("removed", arg)
     elif target == "builds":
         if not RE_INT.match(arg):
@@ -1018,7 +1076,7 @@ def cmd_cleanup(target: str, arg: str = "") -> None:
 SSH_VERBS = {
     "has": (cmd_has, 2, 50), "refs": (cmd_refs, 1, 1), "push": (cmd_push, 1, 1),
     "put-data": (cmd_put_data, 1, 1), "has-data": (cmd_has_data, 1, 50),
-    "submit": (cmd_submit, 0, 0), "status": (cmd_status, 1, 1), "logs": (cmd_logs, 1, 2),
+    "submit": (cmd_submit, 0, 1), "find-key": (cmd_find_key, 1, 1), "status": (cmd_status, 1, 1), "logs": (cmd_logs, 1, 2),
     "list": (cmd_list, 0, 0), "cancel": (cmd_cancel, 1, 1), "manifest": (cmd_manifest, 1, 1),
     "provenance": (cmd_provenance, 1, 1), "fetch": (cmd_fetch, 1, 1), "info": (cmd_info, 0, 1),
     "cleanup": (cmd_cleanup, 1, 2), "tick": (lambda: tick(), 0, 0),

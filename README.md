@@ -25,6 +25,7 @@ project rjob.toml: [[hosts]] mac, gpuserver, ...  → submit places the job; lat
 ```bash
 rjob submit examples/pb-smoke            # resolves SHAs, pushes missing commits, queues; prints a job id
                                          # (starts a stopped power = "on-demand" host it picks; --no-start: never)
+rjob submit job.toml --idempotency-key K # a retry with the same key and spec prints the same id and starts nothing
 rjob status <id>                         # {"state": "queued|building|running|done|failed|cancelled|timeout|dead", ...}
 rjob logs <id> 50
 rjob wait <id> --interval 60             # exits 0 iff the job finished with state "done"
@@ -36,6 +37,16 @@ rjob power status|start|stop|hold ...    # cloud hosts: state, start, stop once 
 rjob put-data big_input.json             # upload once per host (content-addressed); submit uploads [data] to the placed host itself
 rjob cleanup job <id> | rjob cleanup builds 30
 ```
+
+## Idempotent submit (for orchestrators)
+
+`rjob submit --idempotency-key KEY` makes retries safe after crashes and lost responses:
+
+- **Same key, same spec.** The existing job id is printed on stdout (exit 0), whatever the job's state. Nothing is shipped, queued or started. A note goes to stderr.
+- **Same key, another spec.** The submit is refused with **exit 3**; retrying cannot help. The spec is the resolved job (full SHAs, data sha256, resources, argv, runs_dir) plus the sha256 of each `run.files` overlay; the branch name does not count.
+- **Where the key lives.** The host records it with the job (`keys/` and the job's `state.json`; never `job.json` or `provenance.json`) and checks it under the scheduler lock, so concurrent submits collapse to one job. Before it ships anything, the client pins key → host in `~/.local/state/rjob/keys/`, so a retry goes to the same host even though placement would now pick another. Without a pin, the client asks the reachable project hosts (`find-key`); a stopped or unreachable host is named in a warning.
+- **Keys.** Letters, digits and `._:-`, first a letter or digit, at most 128 characters; unique per host (use UUIDs). `rjob cleanup job ID` frees the key.
+- **Old runners.** A keyed submit to a host whose `run_job.py` predates keys is refused before anything is sent: re-run `host/install.sh` there. Without a key nothing changes.
 
 ## Local runs: `capjob` (memory cap + rjob fallback)
 
@@ -141,6 +152,7 @@ Linux servers currently use the same native backend (per-SHA worktree + uv venv)
 - multi-host: placement by device and free capacity, spill to the next host, recorded hosts, disjoint GPU ids, memory estimates, and compatibility with runners that predate multi-host;
 - autostop (with a fake provider): no stop while jobs run or queue, within the idle window, under a hold or a login; `request-stop`; submits refused while stopping; provider failures; boot restarts queued jobs; the Nebius provider's CLI arguments; the Nebius setup scripts (scoping, re-runs, key handling, least-privilege refusal) against a stub CLI;
 - `rjob power`: status, start (idempotent, waits for the runner), stop through the host, hold, the stopped-host hint, power.toml permissions; `vm/nebius-vm-setup.sh`.
+- Idempotency keys: one job per key (retry, concurrent submits, done or cancelled jobs), conflicts (exit 3), a retry finding the job on its first host when placement would pick another (pin, lost local state, crash before the answer), stopping hosts, hostile keys, dry runs, cleanup, branch-independent code specs, runners without keys, and no change without a key.
 - Start on submit: a stopped `power = "on-demand"` host is placed and started (not on a dry run or with `--no-start`), a pinned one too; a stopping host is started again after the stop; the `host is stopping` retry; stale stopping markers; `fetch --start`; stale autostop decisions after a boot.
 
 ## Security model
