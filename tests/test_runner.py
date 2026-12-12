@@ -866,6 +866,191 @@ def wait_state_any(rj, job_id, states, timeout=30):
     return st
 
 
+def idempotency(main_repo):
+    """#19: `rjob submit --idempotency-key`: one job per key, across hosts, crashes and retries."""
+    import io, tarfile
+    setup_host(TMP / "home-ia", "cpu_slots = 1\n")
+    setup_host(TMP / "home-ib", "cpu_slots = 4\n")
+    proj = TMP / "iproj"
+    proj.mkdir()
+    (proj / "rjob.toml").write_text('runs_dir = "runs"\n[[hosts]]\nalias = "ia"\n[[hosts]]\nalias = "ib"\n'
+                                     '[[hosts]]\nalias = "deadhost"\n')
+    bare = [sys.executable, str(REPO / "client/rjob")]
+    state = TMP / "state"
+
+    def rj(*args, env=None):
+        return sh(*bare, *args, check_rc=False, env=env)
+
+    def jobs_on(h):
+        d = TMP / f"home-{h}/rjob/jobs"
+        return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+    def jsonl():
+        p = state / "jobs.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+    def pins():
+        d = state / "keys"
+        return {json.loads(p.read_text())["key"]: json.loads(p.read_text()) for p in d.glob("*.json")} if d.is_dir() else {}
+
+    def pin_file(key):
+        import hashlib
+        return state / "keys" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    def host_of(r):
+        lines = [l for l in r.stderr.splitlines() if l.startswith("host: ")]
+        return lines[0].split()[1] if lines else None
+
+    def run_job(home, cmd, payload=b""):
+        return subprocess.run([str(home / "rjob/bin/run-job")], input=payload, capture_output=True,
+                              env=dict(os.environ, SSH_ORIGINAL_COMMAND=cmd, HOME=str(home)))
+
+    def tarball(job):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            raw = json.dumps(job).encode()
+            ti = tarfile.TarInfo("job.json")
+            ti.size = len(raw)
+            tar.addfile(ti, io.BytesIO(raw))
+        return buf.getvalue()
+
+    sleeper = "import time\ntime.sleep(float(open('t').read()))\n"
+    sp = write_spec(proj / "jobs/k1", 'name = "k1"\n[resources]\ncpus = 1\n'
+                    '[run]\nargv = ["python", "main.py"]\nfiles = ["main.py", "t"]\n', {"main.py": sleeper, "t": "30"})
+
+    # no key: unchanged (no pin, no key fields)
+    n0, p0 = len(jsonl()), dict(pins())
+    r = rj("submit", str(sp), "--host", "ib")
+    plain = r.stdout.strip()
+    check(r.returncode == 0 and pins() == p0 and "idempotency_key" not in jsonl()[-1], "no key: no pin, no key field")
+    st = json.loads((TMP / f"home-ib/rjob/jobs/{plain}/state.json").read_text())
+    check("idempotency_key" not in st and "spec_fingerprint" not in st, "no key: host state.json unchanged")
+    rj("cancel", plain)
+
+    # first keyed submit
+    r1 = rj("submit", str(sp), "--idempotency-key", "run-1")
+    id1 = r1.stdout.strip()
+    check(r1.returncode == 0 and host_of(r1) == "ia" and jobs_on("ia") == [id1], "keyed submit queues one job on ia")
+    check(jsonl()[-1].get("idempotency_key") == "run-1" and jsonl()[-1]["id"] == id1, "jobs.jsonl records the key")
+    hst = json.loads((TMP / f"home-ia/rjob/jobs/{id1}/state.json").read_text())
+    check(pins()["run-1"]["id"] == id1 and hst.get("idempotency_key") == "run-1"
+          and hst.get("spec_fingerprint") == pins()["run-1"]["fingerprint"],
+          "pin and host state agree (client and host fingerprints equal)")
+    wait_state_any(rj, id1, {"running"})
+    jtext = (TMP / f"home-ia/rjob/jobs/{id1}/job.json").read_text()
+    ptext = (TMP / f"home-ia/rjob/jobs/{id1}/provenance.json").read_text()
+    check("idempotency" not in jtext and "fingerprint" not in jtext and "idempotency" not in ptext,
+          "job.json and provenance.json carry no key fields")
+
+    # retry from the pin: same id, nothing new, no duplicate jsonl line
+    n1 = len(jsonl())
+    r2 = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r2.returncode == 0 and r2.stdout.strip() == id1 and "nothing started" in r2.stderr, "retry returns the same id")
+    check(jobs_on("ia") == [id1] and jobs_on("ib") == [plain] and len(jsonl()) == n1, "retry starts nothing, records nothing")
+
+    # placement would now pick ib; a retry with local state lost still finds ia's job
+    check(host_of(rj("submit", str(sp), "--dry-run")) == "ib", "busy ia: placement now picks ib")
+    shutil.rmtree(state / "keys")
+    r3 = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r3.returncode == 0 and r3.stdout.strip() == id1 and jobs_on("ib") == [plain],
+          "lost local state: key found on ia via find-key, nothing on ib")
+    check("deadhost" in r1.stderr and "not checked" in r1.stderr, "new key: unreachable host named in a warning")
+
+    # another spec under the same key: exit 3, nothing queued (pin path and probe path)
+    (sp.parent / "t").write_text("31")
+    r = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r.returncode == 3 and "idempotency key conflict" in r.stderr, "changed overlay: conflict, exit 3")
+    shutil.rmtree(state / "keys")
+    r = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r.returncode == 3 and jobs_on("ia") == [id1] and jobs_on("ib") == [plain], "conflict found by probe; nothing queued")
+    (sp.parent / "t").write_text("30")
+    shutil.rmtree(state / "keys")
+    r = rj("submit", str(sp), "--idempotency-key", "run-1", "--host", "ib")
+    check(r.returncode != 0 and "is job" in r.stderr and jobs_on("ib") == [plain], "--host other than the key's host refused")
+    rj("submit", str(sp), "--idempotency-key", "run-1")  # pin again
+
+    # host side: atomic, conflict, stopping, hostile keys
+    hjob = {"name": "h", "resources": {"cpus": 1}, "run": {"argv": ["python", "-c", "pass"], "files": []}, "runs_dir": "x"}
+    ia = TMP / "home-ia"
+    procs = [subprocess.Popen([str(ia / "rjob/bin/run-job")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=dict(os.environ, SSH_ORIGINAL_COMMAND="submit run-h", HOME=str(ia)))
+             for _ in range(3)]
+    outs = [p.communicate(tarball(hjob))[0].decode().strip() for p in procs]
+    check(len(set(outs)) == 1 and outs[0] in jobs_on("ia") and len(jobs_on("ia")) == 2, "concurrent host submits: one job")
+    p = run_job(ia, "submit run-h", tarball(dict(hjob, name="other")))
+    check(p.returncode == 2 and b"idempotency key conflict" in p.stderr, "host refuses a key with another spec")
+    (ia / "rjob/power/stopping").write_text("x")
+    p = run_job(ia, "submit run-h", tarball(hjob))
+    check(p.returncode == 0 and p.stdout.decode().strip() == outs[0], "stopping host still answers a known key")
+    p = run_job(ia, "submit run-new", tarball(hjob))
+    check(p.returncode == 2 and b"host is stopping" in p.stderr, "stopping host refuses a new key")
+    (ia / "rjob/power/stopping").unlink()
+    for bad in ("../x", ".x", "a/b", "x" * 129):
+        p = run_job(ia, f"submit {bad}", tarball(hjob))
+        q = run_job(ia, f"find-key {bad}")
+        check(p.returncode == 2 and q.returncode == 2, f"host rejects key {bad[:12]!r}")
+    for bad in ("../x", "a b", ".x", "x" * 129):
+        r = rj("submit", str(sp), "--idempotency-key", bad)
+        check(r.returncode == 2 and "--idempotency-key" in r.stderr, f"client rejects key {bad[:12]!r}")
+    check(len(jobs_on("ia")) == 2 and jobs_on("ib") == [plain], "rejected keys queued nothing")
+
+    # crash after the pin, before the answer: the retry goes to the pinned host only
+    pin_file("run-2").write_text(json.dumps({"key": "run-2", "fingerprint": "", "host": "ia", "id": None}))
+    r = rj("submit", str(sp), "--idempotency-key", "run-2")
+    id2 = r.stdout.strip()
+    check(r.returncode == 0 and host_of(r) == "ia" and id2 in jobs_on("ia") and jobs_on("ib") == [plain],
+          "pin without id: submitted on the pinned host, not by placement")
+    pin_file("run-2").write_text(json.dumps({"key": "run-2", "fingerprint": "", "host": "ia", "id": None}))
+    r = rj("submit", str(sp), "--idempotency-key", "run-2")
+    check(r.returncode == 0 and r.stdout.strip() == id2 and len(jobs_on("ia")) == 3, "pin without id, job on host: same id")
+
+    # concurrent client retries: one job
+    procs = [subprocess.Popen(bare + ["submit", str(sp), "--idempotency-key", "run-3"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for _ in range(3)]
+    outs = [p.communicate()[0].strip() for p in procs]
+    check(len(set(outs)) == 1 and outs[0] and len(jobs_on("ia")) + len(jobs_on("ib")) == 5, "concurrent keyed submits: one job")
+    for jid in (id2, outs[0]):
+        rj("cancel", jid)
+
+    # dry run: read-only
+    r = rj("submit", str(sp), "--idempotency-key", "run-dry", "--dry-run")
+    check(r.returncode == 0 and "is new" in r.stderr and "run-dry" not in pins(), "dry run, new key: writes no pin")
+    r = rj("submit", str(sp), "--idempotency-key", "run-1", "--dry-run")
+    check(r.stdout.strip() == id1 and "would return it" in r.stderr, "dry run, known key: reports the job")
+
+    # finished jobs keep their key; cleanup frees it
+    rj("cancel", id1)
+    r = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r.stdout.strip() == id1, "cancelled job: same id from the pin")
+    shutil.rmtree(state / "keys")
+    r = rj("submit", str(sp), "--idempotency-key", "run-1")
+    check(r.stdout.strip() == id1 and "(cancelled)" in r.stderr, "cancelled job: same id from the host")
+    rj("cleanup", "job", id1)
+    q = run_job(ia, "find-key run-1")
+    check(q.stdout.strip() == b"{}" and "run-1" not in pins(), "cleanup job frees the key on host and VM")
+
+    # code jobs: the branch name is not part of the spec
+    cspec = write_spec(TMP / "jobs/idem-code", f'name = "idem-code"\n[code]\npath = "{main_repo}"\n'
+                       'build_steps = []\n[run]\nargv = ["python3", "-c", "pass"]\n')
+    r = rj("submit", str(cspec), "--idempotency-key", "code-1", "--host", "ib")
+    cid = r.stdout.strip()
+    git(main_repo, "switch", "-q", "-c", "idem-other")
+    shutil.rmtree(state / "keys")
+    r = rj("submit", str(cspec), "--idempotency-key", "code-1", "--host", "ib")
+    git(main_repo, "switch", "-q", "main")
+    check(r.returncode == 0 and r.stdout.strip() == cid, "same SHA from another branch: same job")
+
+    # old runner: unkeyed works, keyed refused before anything is shipped
+    old = sh("git", "-C", str(REPO), "show", f"{OLD_RUNNER_REV}:host/run_job.py").stdout
+    setup_host(TMP / "home-oldk", "", runner=old)
+    lone = write_spec(TMP / "idem-lone", 'name = "lone"\n[resources]\ncpus = 1\n[run]\nargv = ["python", "-c", "pass"]\n')
+    r = rj("submit", str(lone), "--host", "oldk")
+    check(r.returncode == 0 and r.stdout.strip() in jobs_on("oldk"), "old runner: unkeyed submit works")
+    r = rj("submit", str(lone), "--host", "oldk", "--idempotency-key", "old-1")
+    check(r.returncode != 0 and "re-run host/install.sh" in r.stderr and len(jobs_on("oldk")) == 1
+          and "old-1" not in pins(), "old runner: keyed submit refused, nothing queued, no pin")
+
+
 def main():
     setup_host()
     main_repo, sub = setup_repos()
@@ -1030,6 +1215,7 @@ files = ["main.py"]
     rjob_power()
     start_on_submit()
     nebius_setup_scripts()
+    idempotency(main_repo)
     print(f"\n{len(FAILS)} failures" if FAILS else "\nall checks passed")
     if not FAILS:
         shutil.rmtree(TMP, ignore_errors=True)
