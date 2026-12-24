@@ -804,7 +804,9 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
             if found := ask_missed(a, proj, key, missed):
                 answer(*found)
                 return
-        if a.dry_run:
+        if a.dry_run and a.strict_key and missed:  # callers read "is new" as "nothing was queued"
+            print(f"dry run: idempotency key {key} was not found, but {', '.join(missed)} was not asked", file=sys.stderr)
+        elif a.dry_run:
             print(f"dry run: idempotency key {key} is new", file=sys.stderr)
         elif host:
             ks.write_pin(host, None)
