@@ -37,7 +37,8 @@ This repo is the bridge from the sandboxed agent VM to remote compute hosts. Kee
 4. **Job contract.** `job.json` has the keys `name`, `code{repo,sha,submodules,build_steps?}`, `resources{device,cpus,timeout_hours,gpus?,mem_gb?}`, `run{argv,files,outputs}`, `data` and `runs_dir`. It is protected: a future container or Slurm backend must honour the same contract. Changes are additive only.
 5. **Idempotent submit.** A keyed `submit` is checked and recorded under `flock("scheduler")`, so one key gives one job per host. The key and fingerprint live in `keys/` and `state.json`, never in `job.json` or `provenance.json`. `spec_fingerprint` is identical in `client/rjob` and `host/run_job.py`. The client pins key → host before it ships anything, and a keyed submit never falls back to an unkeyed one. Without a key, submit behaves exactly as before.
 6. **Exit codes** of `client/rjob` (table in the README) are an interface for orchestrators: never change the meaning of a code. A submit failure that a retry may cure exits 75, one that it can't cure 2. Also keep the stderr phrases callers matched before the codes: `is a cloud host, now STOPPED`, `no such job`, `is new`, `is job ID`.
-7. **Mixed versions.** The client must work with hosts that run an older `run_job.py` (hosts update only when their owner re-runs `install.sh`): new `info` fields are optional on the client side, new job fields optional on the host side.
+7. **Names are checked as early as they are known.** `path_error` (declared paths) is identical in `client/rjob` and `host/run_job.py` and runs before anything is shipped or queued; `output_name_ok` runs when the job ends. `fetch` must not fail for good because of one name: callers retry it.
+8. **Mixed versions.** The client must work with hosts that run an older `run_job.py` (hosts update only when their owner re-runs `install.sh`): new `info` fields are optional on the client side, new job fields optional on the host side.
 
 ## Workflow
 

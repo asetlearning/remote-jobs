@@ -17,7 +17,8 @@
     rjob list [--all] | info                       jobs / info of one host (--all: every project host)
     rjob push REPO_PATH [REV]                      ship a commit (normally done by submit)
     rjob put-data FILE                             upload a large input once; prints sha256:...
-    rjob cleanup job ID | cleanup builds DAYS
+    rjob cleanup job ID [--force] | cleanup builds DAYS
+                                                   --force: also output files rjob could not fetch
 
 Hosts are ~/.ssh/config aliases whose key is locked to run-job.
 Project: --project, else $RJOB_PROJECT, else `project = ...` in job.toml, else the
@@ -88,7 +89,7 @@ import sys
 import tarfile
 import time
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 STATE = Path(os.environ.get("RJOB_STATE", Path.home() / ".local/state/rjob")).expanduser()
 DEFAULT_RUNS = Path(os.environ.get("RJOB_RUNS_DIR", Path.home() / "rjob-runs")).expanduser()
@@ -102,6 +103,8 @@ POWER_POLL = float(os.environ.get("RJOB_POWER_POLL", 10))   # seconds between cl
 START_TIMEOUT = 600   # seconds from a start until the runner accepts jobs
 PROVIDERS = Path(__file__).resolve().parents[1] / "host/power"   # providers/ shared with the host watchdog
 RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (host/run_job.py has the same)
+RE_REPO = re.compile(r"^[A-Za-z0-9._-]{1,100}$")   # mirror names (host/run_job.py has the same)
+RE_RELPATH = re.compile(r"^(?!/)(?!.*(^|/)\.\.(/|$))[A-Za-z0-9._/+=@,-]{1,400}$")   # declared paths (host/run_job.py has the same)
 EXIT_CONFLICT = 3   # idempotency key already used with another spec: retrying cannot help
 EXIT_STOPPED = 4    # the job's host is a stopped (or stopping) cloud host
 EXIT_CLOUD = 5      # the cloud state could not be read
@@ -514,6 +517,36 @@ def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str | None, dry: 
     return job, base
 
 
+def path_error(job: dict) -> str | None:
+    """Why the job's declared paths (overlay files, data, outputs dir, submodules) cannot be
+    used, or None. Checked at submit, before any build; the same function as host/run_job.py."""
+    run = job["run"]
+    files, data, out = run.get("files", []), list(job.get("data", {})), run.get("outputs", "outputs")
+    if not isinstance(files, list):
+        return "run.files must be a list"
+    subs = list((job.get("code") or {}).get("submodules", {}))
+    for what, paths in (("run.files", files), ("data", data), ("run.outputs", [out]), ("submodule", subs)):
+        for p in paths:
+            if not isinstance(p, str) or not RE_RELPATH.fullmatch(p) or any(len(x) > 255 for x in p.split("/")):
+                return (f"bad {what} path {ascii(p)}: use a relative path of letters, digits and ._/+=@,- "
+                        f"without .. (at most 400 characters)")
+    inputs = {}
+    for what, paths in (("run.files", dict.fromkeys(files)), ("data", data)):
+        for p in paths:
+            q = PurePosixPath(p)
+            if q == PurePosixPath("."):
+                return f"bad {what} path {p!r}: not a file"
+            if q in inputs:
+                return f"{what} path {p!r} is given twice"
+            inputs[q] = p
+    outputs = PurePosixPath(out)
+    for q, p in [*inputs.items(), (outputs, out)]:
+        for parent in ([q] if q is outputs else []) + list(q.parents):
+            if parent in inputs:
+                return f"path {p!r} conflicts with the input file {inputs[parent]!r}"
+    return None
+
+
 @contextlib.contextmanager
 def spec_errors(spec_path: Path):
     """What a broken job spec raises while it is read and resolved locally: exit 2, no traceback."""
@@ -530,6 +563,13 @@ def check_spec(spec_path: Path, spec: dict, proj: dict, hash_data: bool) -> tupl
     is asked, started or sent anything."""
     with spec_errors(spec_path):
         needs(spec.get("resources", {})), job_hours(spec.get("resources", {}))
+        if not isinstance(spec["run"].get("argv"), list) or not spec["run"]["argv"]:
+            die("run.argv must be a non-empty list")
+        job = {"run": spec["run"], "data": spec.get("data", {})}
+        if why := path_error(job):
+            die(why)
+        if PurePosixPath("job.json") in map(PurePosixPath, spec["run"].get("files", [])):
+            die("run.files entry job.json: the name is reserved for the job itself")
         for src in spec.get("data", {}).values():
             p = Path(os.path.expanduser(src))
             if not (p if p.is_absolute() else spec_path.parent / p).is_file():
@@ -537,7 +577,14 @@ def check_spec(spec_path: Path, spec: dict, proj: dict, hash_data: bool) -> tupl
         for f in spec["run"].get("files", []):
             if not (spec_path.parent / f).is_file():
                 die(f"run.files entry {f} not found next to {spec_path}")
-        return resolve_job(spec_path, spec, proj, None, True, hash_data)
+        job, base = resolve_job(spec_path, spec, proj, None, True, hash_data)
+        if why := path_error(job):  # now with the submodules
+            die(why)
+        code = job.get("code") or {}
+        for repo in ([code["repo"]] if code else []) + [s["repo"] for s in code.get("submodules", {}).values()]:
+            if not isinstance(repo, str) or not RE_REPO.fullmatch(repo):
+                die(f"bad repo name {ascii(repo)}: letters, digits and ._- only; set repo = ... in [code] or its submodule")
+        return job, base
 
 
 def cmd_submit(a) -> None:
@@ -931,9 +978,12 @@ def cmd_fetch(a) -> None:
     manifest = json.loads(remote(host, ["manifest", a.id]))
     if a.include:
         manifest = [m for m in manifest if any(fnmatch.fnmatch(m["path"], g) for g in a.include)]
-    todo = [m for m in manifest if not ((out / m["path"]).is_file()
-                                        and (out / m["path"]).stat().st_size == m["size"]
-                                        and sha256(out / m["path"]) == m["sha256"])]
+
+    def intact(m: dict) -> bool:
+        p = out / m["path"]
+        return p.is_file() and p.stat().st_size == m["size"] and sha256(p) == m["sha256"]
+
+    todo = [m for m in manifest if not intact(m)]
     need = sum(m["size"] for m in todo)
     free = shutil.disk_usage(dest).free
     if need > free * 0.9:
@@ -946,13 +996,19 @@ def cmd_fetch(a) -> None:
         if batch and (m is None or size >= BATCH_BYTES):
             fetch_stream(host, a.id, [b["path"] for b in batch], out)
             batch, size = [], 0
-    bad = [m["path"] for m in todo if sha256(out / m["path"]) != m["sha256"]]
+    # all of them: on a case-insensitive drive a fetched file may have replaced one already there
+    bad = [m["path"] for m in manifest if not intact(m)] if todo else []
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
     (dest / "provenance.json").write_bytes(remote(host, ["provenance", a.id]))
-    (dest / "status.json").write_bytes(remote(host, ["status", a.id]))
+    status = remote(host, ["status", a.id])
+    (dest / "status.json").write_bytes(status)
     (dest / "log.txt").write_bytes(remote(host, ["logs", a.id, "100000"]))
     if bad:
         die(f"checksum mismatch: {bad}", 1)
+    st = json.loads(status)
+    if st.get("bad_outputs"):  # not an error: a retry would not get them either
+        print(f"rjob: warning: {st.get('bad_outputs_total', len(st['bad_outputs']))} files not fetched and left on "
+              f"{host}: {st.get('error', '')}", file=sys.stderr)
     print(f"{dest}  ({len(todo)} fetched, {len(manifest) - len(todo)} already present, "
           f"{need / 2**20:.1f} MiB)")
 
@@ -971,7 +1027,18 @@ def cmd_cleanup(a) -> None:
         host = job_host(a)
     else:
         host = default_host(a)
-    sys.stdout.buffer.write(remote(host, ["cleanup", a.what, a.arg]))
+    words = ["cleanup", a.what, a.arg]
+    if a.force:
+        if a.what != "job":
+            die("--force applies to cleanup job")
+        p = subprocess.run(ssh_cmd(host, words + ["force"]), stdin=subprocess.DEVNULL, capture_output=True)
+        if p.returncode == 2 and p.stderr.startswith(b"usage:"):  # a runner without force never refuses
+            p = subprocess.run(ssh_cmd(host, words), stdin=subprocess.DEVNULL, capture_output=True)
+        if p.returncode != 0:
+            remote_failed(host, words, p)
+        sys.stdout.buffer.write(p.stdout)
+    else:
+        sys.stdout.buffer.write(remote(host, words))
     if a.what == "job":  # the host freed the job's idempotency key; forget the local pin too
         for pin in (STATE / "keys").glob("*.json"):
             try:
@@ -1255,6 +1322,7 @@ def main() -> None:
     p = sp.add_parser("put-data"); p.add_argument("file")
     p.set_defaults(fn=lambda a: print(put_data(default_host(a), Path(a.file))))
     p = sp.add_parser("cleanup"); p.add_argument("what", choices=["job", "builds"]); p.add_argument("arg")
+    p.add_argument("--force", action="store_true", help="job: also delete output files rjob could not fetch")
     p.set_defaults(fn=cmd_cleanup)
     a = ap.parse_args()
     a.fn(a)

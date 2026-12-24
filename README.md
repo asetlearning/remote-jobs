@@ -35,7 +35,7 @@ rjob hosts                               # capacity, load, cost/h and max_hours 
 rjob cost [--since YYYY-MM-DD] [--host H]  # hours and cost of recorded jobs, per job and per host
 rjob power status|start|stop|hold ...    # cloud hosts: state, start, stop once idle, keep up (docs/power.md)
 rjob put-data big_input.json             # upload once per host (content-addressed); submit uploads [data] to the placed host itself
-rjob cleanup job <id> | rjob cleanup builds 30
+rjob cleanup job <id> [--force] | rjob cleanup builds 30
 ```
 
 ## Idempotent submit (for orchestrators)
@@ -136,6 +136,8 @@ outputs = "output"             # directory under the work dir that is returned
 
 **Rules**
 - **Exact commits only.** The client refuses a dirty working tree, so commit experimental code on a branch first. The SHAs that are actually used are recorded in `provenance.json`.
+- **Declared paths** (`run.files`, `[data]` names, `run.outputs`, submodule paths) are relative, use only letters, digits and `._/+=@,-`, and must not collide (an input listed twice, or used as a directory by another path). `submit` and `--dry-run` check them locally before a host is asked or started, and the host checks them again before it queues the job, so a bad path exits 2 and never costs a build.
+- **Output file names** are chosen by the job while it runs, so they can only be checked when it ends. Any printable ASCII name works (spaces and `|` too), except a backslash, a part that starts or ends with a space, or a path over 400 characters. Names that differ only in case (`a.txt` and `A.txt`, or a file `a` next to `A/b`) are refused too, all of them, because on a case-insensitive drive one would overwrite the other; folders that differ only in case are fine. A job that leaves refused names (also non-ASCII or control characters) ends `failed` instead of `done`, with the names in the `error` field of `rjob status`. `rjob fetch` then gets the valid files, warns about the rest and exits 0; the rest stay on the host, and `rjob cleanup job ID` refuses to delete them without `--force`. Quote names with spaces or `|` in a shell.
 - **The work directory** mirrors the build tree through symlinks, so relative paths such as `configs/` and `data/` keep working. Overlaid files, data and `outputs` are real files and directories. Jobs never modify the shared build.
 - **Interpreter.** `python` in `argv` runs the build's `.venv`; for jobs without `[code]` it runs the host's default venv.
 - **Environment.** Jobs see `RJOB_JOB_ID`, `RJOB_DEVICE`, `RJOB_CPUS`, `RJOB_GPU_IDS` and `PYTORCH_ENABLE_MPS_FALLBACK=1`. On CUDA hosts `CUDA_VISIBLE_DEVICES` holds the job's GPU ids (empty for CPU jobs), so `cuda:0` is the job's first GPU.
@@ -157,7 +159,7 @@ Linux servers currently use the same native backend (per-SHA worktree + uv venv)
 
 ## Tests
 
-`python3 tests/test_runner.py` runs the full lifecycle without a real host. Section names as arguments run only those (`lifecycle`, `multi_host`, `power`, `start_on_submit`, `nebius`, `idempotency`), so sections can run in parallel. A fake `ssh` invokes the forced-command shim exactly as sshd would. The checks cover:
+`python3 tests/test_runner.py` runs the full lifecycle without a real host. Section names as arguments run only those (`lifecycle`, `multi_host`, `power`, `start_on_submit`, `nebius`, `idempotency`, `paths`), so sections can run in parallel. A fake `ssh` invokes the forced-command shim exactly as sshd would. The checks cover:
 - push, including submodules;
 - build caching;
 - the overlay;
@@ -171,6 +173,7 @@ Linux servers currently use the same native backend (per-SHA worktree + uv venv)
 - autostop (with a fake provider): no stop while jobs run or queue, within the idle window, under a hold or a login; `request-stop`; submits refused while stopping; provider failures; boot restarts queued jobs; the Nebius provider's CLI arguments; the Nebius setup scripts (scoping, re-runs, key handling, least-privilege refusal) against a stub CLI;
 - `rjob power`: status, start (idempotent, waits for the runner), stop through the host, hold, the stopped-host hint, power.toml permissions; `vm/nebius-vm-setup.sh`.
 - Idempotency keys: one job per key (retry, concurrent submits, done or cancelled jobs), conflicts (exit 3), a retry finding the job on its first host when placement would pick another (pin, lost local state, crash before the answer), stopping hosts, hostile keys, dry runs, cleanup, branch-independent code specs, runners without keys, and no change without a key.
+- Paths: bad or colliding declared paths refused before any host is asked, and by the host; output names with spaces and `|` fetched; unfetchable names, and names that differ only in case, fail the job, are skipped by fetch and protected from cleanup.
 - Exit codes: spec errors, unreachable and stopping hosts, stopped cloud hosts, unreadable cloud state, unknown jobs; `--strict-key`; keyed dry runs against old, stopped and unreachable hosts.
 - Start on submit: a stopped `power = "on-demand"` host is placed and started (not on a dry run or with `--no-start`), a pinned one too; a stopping host is started again after the stop; the `host is stopping` retry; stale stopping markers; `fetch --start`; stale autostop decisions after a boot.
 
