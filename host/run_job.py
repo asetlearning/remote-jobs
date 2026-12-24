@@ -39,6 +39,7 @@ Python 3.11+ standard library only.
 # Date: October 5, 2026
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import fcntl
 import hashlib
@@ -241,6 +242,24 @@ def output_name_ok(p: str) -> bool:
     stdin and in tar archives, never in a command, so characters like | and space are safe."""
     return (len(p) <= 400 and all(" " <= c <= "~" and c != "\\" for c in p)
             and all(x not in ("", ".", "..") and x == x.strip() for x in p.split("/")))
+
+
+def split_output_names(names: list[str]) -> tuple[list, list]:
+    """(names rjob can fetch, names it cannot). The second list also has every name of a group
+    that is one file on a case-insensitive drive (a.txt and A.txt, or the file a and A/b): there
+    one would overwrite the other. Folders that differ only in case merge without a loss."""
+    good = [n for n in names if output_name_ok(n)]
+    files: dict[str, set] = {}
+    for n in good:
+        files.setdefault(n.lower(), set()).add(n)
+    clash = {n for same in files.values() if len(same) > 1 for n in same}
+    for n in good:
+        parts = n.lower().split("/")
+        for i in range(1, len(parts)):
+            if same := files.get("/".join(parts[:i])):
+                clash |= same | {n}
+    ok = [n for n in good if n not in clash]
+    return ok, [n for n in names if n in clash or not output_name_ok(n)]
 
 
 def job_dir(job_id: str) -> Path:
@@ -702,23 +721,27 @@ def bad_output_fields(bad: list[str]) -> dict:
     `cleanup job` keeps the job until it is forced."""
     if not bad:
         return {}
-    more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
-    return {"bad_outputs": bad[:20], "bad_outputs_total": len(bad),
-            "error": f"output names rjob cannot fetch: {', '.join(ascii(b) for b in bad[:5])}{more}"}
+    why = []
+    for text, names in (("output names rjob cannot fetch", [b for b in bad if not output_name_ok(b)]),
+                        ("output names that differ only in case", [b for b in bad if output_name_ok(b)])):
+        if names:
+            more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+            why.append(f"{text}: {', '.join(ascii(n) for n in names[:5])}{more}")
+    return {"bad_outputs": bad[:20], "bad_outputs_total": len(bad), "error": "; ".join(why)}
+
+
+def output_files(out: Path) -> list[str]:
+    return [str(p.relative_to(out)) for p in sorted(out.rglob("*")) if p.is_file() and not p.is_symlink()]
 
 
 def write_manifest(d: Path, job: dict) -> tuple[list, list]:
     """(manifest items, names left out because rjob cannot fetch them)."""
     out = outputs_dir(d, job)
-    items, bad = [], []
-    if out.is_dir():
-        for p in sorted(out.rglob("*")):
-            if p.is_file() and not p.is_symlink():
-                name = str(p.relative_to(out))
-                if not output_name_ok(name):
-                    bad.append(name)
-                    continue
-                items.append({"path": name, "size": p.stat().st_size, "sha256": sha256_file(p)})
+    ok, bad = split_output_names(output_files(out))
+    items = []
+    for name in ok:
+        with contextlib.suppress(FileNotFoundError):  # a running job may delete its temporary files
+            items.append({"path": name, "size": (out / name).stat().st_size, "sha256": sha256_file(out / name)})
     write_json(d / "manifest.json", items)
     return items, bad
 
@@ -944,8 +967,9 @@ def cmd_manifest(job_id: str) -> None:
     if items is None:
         items, bad = write_manifest(d, job)
     else:  # a manifest from a runner that did not check names yet may list bad ones
-        bad = [m["path"] for m in items if not output_name_ok(m["path"])]
-        items = [m for m in items if output_name_ok(m["path"])]
+        ok, bad = split_output_names([m["path"] for m in items])
+        ok = set(ok)
+        items = [m for m in items if m["path"] in ok]
     if bad and st["state"] in TERMINAL and "bad_outputs" not in st:
         set_state(d, **bad_output_fields(bad))
     print(json.dumps(items))
@@ -966,13 +990,8 @@ def cmd_fetch(job_id: str) -> None:
         if not output_name_ok(p) or not (out / p).is_file():
             raise UserError(f"bad or missing output path {p}")
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz", compresslevel=1) as tar:
-        if wanted:
-            for p in wanted:
-                tar.add(out / p, arcname=p, recursive=False)
-        else:
-            for p in sorted(out.rglob("*")):
-                if p.is_file() and not p.is_symlink() and output_name_ok(str(p.relative_to(out))):
-                    tar.add(p, arcname=str(p.relative_to(out)), recursive=False)
+        for p in wanted or split_output_names(output_files(out))[0]:
+            tar.add(out / p, arcname=p, recursive=False)
 
 
 def nvidia_gpus() -> list | None:

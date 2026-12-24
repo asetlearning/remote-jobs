@@ -978,9 +978,12 @@ def cmd_fetch(a) -> None:
     manifest = json.loads(remote(host, ["manifest", a.id]))
     if a.include:
         manifest = [m for m in manifest if any(fnmatch.fnmatch(m["path"], g) for g in a.include)]
-    todo = [m for m in manifest if not ((out / m["path"]).is_file()
-                                        and (out / m["path"]).stat().st_size == m["size"]
-                                        and sha256(out / m["path"]) == m["sha256"])]
+
+    def intact(m: dict) -> bool:
+        p = out / m["path"]
+        return p.is_file() and p.stat().st_size == m["size"] and sha256(p) == m["sha256"]
+
+    todo = [m for m in manifest if not intact(m)]
     need = sum(m["size"] for m in todo)
     free = shutil.disk_usage(dest).free
     if need > free * 0.9:
@@ -993,7 +996,8 @@ def cmd_fetch(a) -> None:
         if batch and (m is None or size >= BATCH_BYTES):
             fetch_stream(host, a.id, [b["path"] for b in batch], out)
             batch, size = [], 0
-    bad = [m["path"] for m in todo if sha256(out / m["path"]) != m["sha256"]]
+    # all of them: on a case-insensitive drive a fetched file may have replaced one already there
+    bad = [m["path"] for m in manifest if not intact(m)] if todo else []
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
     (dest / "provenance.json").write_bytes(remote(host, ["provenance", a.id]))
     status = remote(host, ["status", a.id])

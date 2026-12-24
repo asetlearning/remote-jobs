@@ -1448,6 +1448,44 @@ def paths(main_repo):
           f"legacy manifest: valid files fetched, the rest named {r.stderr[-200:]}")
     check(rjob("cleanup", "job", jid, check_rc=False).returncode == 2, "legacy manifest: cleanup keeps the job too")
 
+    # names that are one file on a case-insensitive drive: none of them is fetched
+    for names, want in ((["a.txt", "A.txt", "ok.txt"], ["A.txt", "a.txt"]), (["a", "A/b", "A/c/d", "ab"], ["A/b", "A/c/d", "a"]),
+                        (["x/F", "X/f/g"], ["X/f/g", "x/F"]), (["D/x", "d/y"], []), (["a", "b/a", "B/A2"], [])):
+        ok, no = hr.split_output_names(names)
+        check(sorted(no) == want and sorted(ok + no) == sorted(names), f"case collisions in {names}: {no}")
+    clash = ["a.txt", "A.txt", "f", "F/g"]
+    jid, st = run("names-case", clash + ["ok.txt", "D/x", "d/y"])
+    jdir = HOSTHOME / "rjob/jobs" / jid
+    check(st["state"] == "failed" and sorted(st["bad_outputs"]) == sorted(clash)
+          and st["error"].startswith("output names that differ only in case: "), f"case collisions fail the job {st.get('error')}")
+    r = rjob("fetch", jid, check_rc=False)
+    got = sorted(str(p.relative_to(runs / jid / "outputs")) for p in (runs / jid / "outputs").rglob("*") if p.is_file())
+    check(r.returncode == 0 and got == ["D/x", "d/y", "ok.txt"] and "differ only in case" in r.stderr, f"the others are fetched {got}")
+    check(rjob("cleanup", "job", jid, check_rc=False).returncode == 2 and jdir.is_dir(), "cleanup keeps the colliding files")
+    jid, st = run("names-both", ["b\\d", "a.txt", "A.txt"])
+    check("cannot fetch: 'b" in st["error"] and "; output names that differ only in case: " in st["error"], f"both reasons named {st['error']}")
+    # the same files listed by an older runner's manifest
+    jid, st = run("names-case-legacy", ["ok.txt"])
+    jdir = HOSTHOME / "rjob/jobs" / jid
+    m = json.loads((jdir / "manifest.json").read_text())
+    (jdir / "manifest.json").write_text(json.dumps(m + [dict(m[0], path="a.txt"), dict(m[0], path="A.txt")]))
+    r = rjob("fetch", jid, check_rc=False)
+    check(r.returncode == 0 and "2 files not fetched" in r.stderr and (runs / jid / "outputs/ok.txt").is_file()
+          and rjob("cleanup", "job", jid, check_rc=False).returncode == 2, f"legacy manifest: collisions left out and kept {r.stderr[-200:]}")
+
+    # a fetch that damages a file already present (an older runner, a case-insensitive drive), simulated by a hard link
+    s = write_spec(TMP / "jobs/damage", f'runs_dir = "{runs}"\n[run]\nargv = ["python", "main.py"]\nfiles = ["main.py"]\n',
+                   {"main.py": "import os\nos.makedirs('outputs', exist_ok=True)\nfor n in 'one', 'two':\n    open('outputs/' + n, 'w').write(n)\n"})
+    jid = rjob("submit", str(s)).stdout.strip()
+    wait_state(jid, {"done"}, 30)
+    rjob("fetch", jid)
+    o = runs / jid / "outputs"
+    (o / "two").unlink()
+    os.link(o / "one", o / "two")
+    r = rjob("fetch", jid, check_rc=False)
+    check((o / "one").read_text() == "two" and r.returncode == 1 and "checksum mismatch: ['one']" in r.stderr,
+          f"a present file damaged by the fetch: exit 1 ({r.returncode}) {r.stderr[-200:]}")
+
     # a runner that predates all this: cleanup --force still works
     old = sh("git", "-C", str(REPO), "show", f"{OLD_RUNNER_REV}:host/run_job.py").stdout
     setup_host(TMP / "home-oldp", "", runner=old)
