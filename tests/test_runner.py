@@ -8,7 +8,7 @@ Covers push (incl. submodule), build reuse, submit, queue/slots, wait, fetch
 upload and hostile commands; then multi-host: project file, placement by device
 and free capacity, recorded hosts, GPU id assignment and memory estimates.
 Each ssh alias gets its own host home (home-<alias>).  Run: python3 tests/test_runner.py
-[SECTION...], sections: lifecycle multi_host power start_on_submit nebius idempotency
+[SECTION...], sections: lifecycle multi_host power start_on_submit nebius idempotency paths
 (default all; separate processes have separate scratch dirs, so they can run in parallel).
 """
 # Created by: Alex Myasnikov
@@ -1299,13 +1299,122 @@ files = ["main.py"]
     print(rjob("list").stdout)
 
 
+def paths():
+    """#24: declared paths are checked before anything is shipped or built, output names when the job ends."""
+    import io, tarfile
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    cl = load_client()
+    ms = spec_from_loader("run_job_mod", SourceFileLoader("run_job_mod", str(REPO / "host/run_job.py")))
+    hr = module_from_spec(ms)
+    ms.loader.exec_module(hr)
+    runs = TMP / "runs"
+    bad_jobs = {
+        "file with a space": {"files": ["a b"]}, "file with |": {"files": ["a|b"]}, "absolute file": {"files": ["/etc/x"]},
+        "file with ..": {"files": ["../x"]}, "file with newline": {"files": ["x\n"]}, "long name": {"files": ["x" * 256]},
+        "file is .": {"files": ["."]}, "files not a list": {"files": "abc"}, "outputs with ..": {"outputs": "../out"},
+        "outputs with |": {"outputs": "o|t"}, "outputs is an input": {"files": ["out"], "outputs": "out"},
+        "outputs under an input": {"files": ["out"], "outputs": "out/x"}, "input under an input": {"files": ["a", "a/b"]},
+        "same path spelled twice": {"files": ["a", "./a"]}, "outputs not a string": {"outputs": 3},
+    }
+    for what, run in bad_jobs.items():
+        job = {"run": {"argv": ["true"], **run}}
+        check(cl.path_error(job) and cl.path_error(job) == hr.path_error(job), f"path_error: {what} ({hr.path_error(job)})")
+    for what, job in {"bad data name": {"run": {}, "data": {"a b": "x"}},
+                      "data is an overlay": {"run": {"files": ["a"]}, "data": {"a": "x"}},
+                      "bad submodule": {"run": {}, "code": {"submodules": {"ext/s b": {}}}}}.items():
+        check(cl.path_error(job) and cl.path_error(job) == hr.path_error(job), f"path_error: {what}")
+    good = {"run": {"files": ["configs/c.json", "outputs/seed.txt", "a", "a"], "outputs": "outputs"},
+            "data": {"data/x.bin": "x"}, "code": {"submodules": {"cpp/tcgraph": {}}}}
+    check(cl.path_error(good) is None and hr.path_error(good) is None, "path_error: ordinary jobs pass, outputs may hold an input")
+    check(cl.path_error({"run": {"outputs": "."}}) is None, "path_error: outputs may be the work dir")
+
+    # client: refused before any host is asked (deadhost would exit 75)
+    for what, text in {"outputs": '[run]\nargv = ["true"]\noutputs = "o|t"\n', "file": '[run]\nargv = ["true"]\nfiles = ["a b"]\n',
+                       "data": '[data]\n"a b" = "job.toml"\n[run]\nargv = ["true"]\n',
+                       "job.json": '[run]\nargv = ["true"]\nfiles = ["job.json"]\n', "argv": '[run]\nargv = []\n'}.items():
+        s = write_spec(TMP / "jobs/badpath", text, {"a b": "", "job.json": "{}"})
+        for extra in ([], ["--dry-run"], ["--dry-run", "--idempotency-key", "bp"]):
+            r = sh(*RJOB[:2], "--host", "deadhost", "submit", str(s), *extra, check_rc=False)
+            check(r.returncode == 2 and "Traceback" not in r.stderr, f"client refuses a bad {what} {extra} ({r.returncode})")
+    # host: refused at submit, nothing queued
+    njobs = lambda: len(list((HOSTHOME / "rjob/jobs").glob("*")))
+    n = njobs()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        raw = json.dumps({"name": "x", "run": {"argv": ["true"], "files": [], "outputs": "o|t"}}).encode()
+        ti = tarfile.TarInfo("job.json")
+        ti.size = len(raw)
+        tar.addfile(ti, io.BytesIO(raw))
+    p = subprocess.run([str(HOSTHOME / "rjob/bin/run-job")], input=buf.getvalue(), capture_output=True,
+                       env=dict(os.environ, SSH_ORIGINAL_COMMAND="submit", HOME=str(HOSTHOME)))
+    check(p.returncode == 2 and b"bad run.outputs path" in p.stderr and njobs() == n, "host refuses a bad outputs path at submit")
+
+    # output names: every allowed character survives a round trip
+    chars = "".join(chr(c) for c in range(32, 127) if chr(c) not in "/\\")
+    names = ["cc.t1625.LW4|cc|s1.jsonl.gz", "with space.txt", "a b/c  d|e.txt", "x" + chars + "x", "-dash", "[g]*.txt"]
+    main_py = ("import json, os\nfor n in json.load(open('names.json')):\n    p = os.fsencode('outputs/') + n.encode('latin-1')\n"
+               "    os.makedirs(os.path.dirname(p), exist_ok=True)\n    open(p, 'w').write('v')\n")
+
+    def run(name, outs, tail="", state="done"):
+        s = write_spec(TMP / "jobs" / name, f'name = "{name}"\nruns_dir = "{runs}"\n[run]\nargv = ["python", "main.py"]\n'
+                       'files = ["main.py", "names.json"]\n', {"main.py": main_py + tail, "names.json": json.dumps(outs)})
+        jid = rjob("submit", str(s)).stdout.strip()
+        return jid, wait_state(jid, {"done", "failed", "timeout"}, 30)
+
+    jid, st = run("names-ok", names)
+    check(st["state"] == "done" and "bad_outputs" not in st, f"names with spaces, | and all printable ASCII: done {st.get('error')}")
+    r = rjob("fetch", jid, check_rc=False)
+    got = sorted(str(p.relative_to(runs / jid / "outputs")) for p in (runs / jid / "outputs").rglob("*") if p.is_file())
+    check(r.returncode == 0 and got == sorted(names) and "warning" not in r.stderr, f"and all are fetched {r.stderr[-200:]}")
+    check("0 fetched" in rjob("fetch", jid).stdout, "fetch again: already present")
+    rjob("cleanup", "job", jid)
+
+    bad = ["new\nline", "back\\slash", " lead", "trail ", "d /x", "caf\u00e9", "tab\t"]
+    jid, st = run("names-bad", ["good.txt"] + bad)
+    jdir = HOSTHOME / "rjob/jobs" / jid
+    check(st["state"] == "failed" and st["exit_code"] == 0 and st["bad_outputs_total"] == len(bad)
+          and "output names rjob cannot fetch: " in st["error"] and "and 2 more" in st["error"],
+          f"unfetchable names fail the job, with the names {st.get('error')}")
+    check(json.loads((jdir / "provenance.json").read_text())["state"] == "failed", "provenance agrees with the state")
+    r = rjob("fetch", jid, check_rc=False)
+    got = [str(p.relative_to(runs / jid / "outputs")) for p in (runs / jid / "outputs").rglob("*") if p.is_file()]
+    check(r.returncode == 0 and got == ["good.txt"] and "7 files not fetched and left on testhost" in r.stderr,
+          f"fetch gets the valid files, warns, exits 0 {r.stderr[-200:]}")
+    r = rjob("cleanup", "job", jid, check_rc=False)
+    check(r.returncode == 2 and "--force" in r.stderr and jdir.is_dir(), f"cleanup keeps files that exist only there {r.stderr}")
+    check(host(f"cleanup job {jid} yes").returncode == 2 and jdir.is_dir(), "cleanup: only the word force forces")
+    check("removed" in rjob("cleanup", "job", jid, "--force").stdout and not jdir.exists(), "cleanup --force removes the job")
+
+    jid, st = run("names-fail", ["b\\d"], "raise SystemExit(3)\n")
+    check(st["state"] == "failed" and st["exit_code"] == 3 and "error" in st, "a failed job keeps its exit code and names them too")
+    # a job that ended under an older runner: done, with the bad name in its manifest
+    jid, st = run("names-legacy", ["ok.txt"])
+    jdir = HOSTHOME / "rjob/jobs" / jid
+    m = json.loads((jdir / "manifest.json").read_text())
+    (jdir / "manifest.json").write_text(json.dumps(m + [dict(m[0], path="b\\d")]))
+    r = rjob("fetch", jid, check_rc=False)
+    check(r.returncode == 0 and "1 files not fetched" in r.stderr and (runs / jid / "outputs/ok.txt").is_file(),
+          f"legacy manifest: valid files fetched, the rest named {r.stderr[-200:]}")
+    check(rjob("cleanup", "job", jid, check_rc=False).returncode == 2, "legacy manifest: cleanup keeps the job too")
+
+    # a runner that predates all this: cleanup --force still works
+    old = sh("git", "-C", str(REPO), "show", f"{OLD_RUNNER_REV}:host/run_job.py").stdout
+    setup_host(TMP / "home-oldp", "", runner=old)
+    s = write_spec(TMP / "jobs/oldp", '[run]\nargv = ["python", "-c", "pass"]\n')
+    ro = lambda *a: sh(*RJOB[:2], "--host", "oldp", *a)
+    jid = ro("submit", str(s)).stdout.strip()
+    wait_state_any(ro, jid, {"done"})
+    check("removed" in ro("cleanup", "job", jid, "--force").stdout, "old runner: cleanup --force falls back to cleanup")
+
+
 def main():
     setup_host()
     main_repo, sub = setup_repos()
     sections = {"lifecycle": lambda: lifecycle(main_repo, sub), "multi_host": multi_host,
                 "power": lambda: (autostop(), rjob_power()),   # rjob_power reuses autostop's host
                 "start_on_submit": start_on_submit, "nebius": nebius_setup_scripts,
-                "idempotency": lambda: idempotency(main_repo)}
+                "idempotency": lambda: idempotency(main_repo), "paths": paths}
     names = sys.argv[1:] or list(sections)
     if unknown := [n for n in names if n not in sections]:
         sys.exit(f"unknown section {unknown}; have {list(sections)}")

@@ -55,7 +55,7 @@ import tarfile
 import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     import tomllib
@@ -82,6 +82,7 @@ RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 RE_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 RE_INT = re.compile(r"^[0-9]{1,6}$")
 GPU_DEVICES = ("mps", "cuda", "gpu", "auto")
+# declared paths (client/rjob has the same); names a job gives its outputs: output_name_ok
 RE_RELPATH = re.compile(r"^(?!/)(?!.*(^|/)\.\.(/|$))[A-Za-z0-9._/+=@,-]{1,400}$")
 RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (client/rjob has the same)
 
@@ -232,6 +233,14 @@ def git(*args, git_dir: Path | None = None, cwd=None, capture=True) -> str:
     cmd += list(args)
     out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=capture, text=True)
     return out.stdout.strip() if capture else ""
+
+
+def output_name_ok(p: str) -> bool:
+    """Can rjob fetch an output file of this name? Printable ASCII without backslash, no empty,
+    "." or ".." part, and no part that starts or ends with a space. Names travel one per line on
+    stdin and in tar archives, never in a command, so characters like | and space are safe."""
+    return (len(p) <= 400 and all(" " <= c <= "~" and c != "\\" for c in p)
+            and all(x not in ("", ".", "..") and x == x.strip() for x in p.split("/")))
 
 
 def job_dir(job_id: str) -> Path:
@@ -667,11 +676,18 @@ def supervise(job_id: str) -> None:
         prov["exit_code"] = exit_code
         prov["state"] = final
         write_json(d / "provenance.json", prov)
+        bad = []
         try:
-            write_manifest(d, job)
+            _, bad = write_manifest(d, job)
         except Exception as exc:
             log.write(f"[rjob] manifest error: {exc}\n")
-        set_state(d, state=final, exit_code=exit_code, finished=now())
+        fields = bad_output_fields(bad)
+        if bad:
+            log.write(f"[rjob] ERROR: {fields['error']}\n")
+            if final == "done":
+                final = prov["state"] = "failed"
+                write_json(d / "provenance.json", prov)
+        set_state(d, state=final, exit_code=exit_code, finished=now(), **fields)
         log.write(f"[rjob] {final} exit={exit_code}\n")
         log.close()
         tick()
@@ -681,23 +697,69 @@ def outputs_dir(d: Path, job: dict) -> Path:
     return d / "work" / job["run"].get("outputs", "outputs")
 
 
-def write_manifest(d: Path, job: dict) -> list:
+def bad_output_fields(bad: list[str]) -> dict:
+    """state.json fields for output files rjob cannot fetch; they stay on the host, and
+    `cleanup job` keeps the job until it is forced."""
+    if not bad:
+        return {}
+    more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
+    return {"bad_outputs": bad[:20], "bad_outputs_total": len(bad),
+            "error": f"output names rjob cannot fetch: {', '.join(ascii(b) for b in bad[:5])}{more}"}
+
+
+def write_manifest(d: Path, job: dict) -> tuple[list, list]:
+    """(manifest items, names left out because rjob cannot fetch them)."""
     out = outputs_dir(d, job)
-    items = []
+    items, bad = [], []
     if out.is_dir():
         for p in sorted(out.rglob("*")):
             if p.is_file() and not p.is_symlink():
-                items.append({"path": str(p.relative_to(out)), "size": p.stat().st_size,
-                              "sha256": sha256_file(p)})
+                name = str(p.relative_to(out))
+                if not output_name_ok(name):
+                    bad.append(name)
+                    continue
+                items.append({"path": name, "size": p.stat().st_size, "sha256": sha256_file(p)})
     write_json(d / "manifest.json", items)
-    return items
+    return items, bad
 
 
 # ---------------------------------------------------------------- job verbs
 
+def path_error(job: dict) -> str | None:
+    """Why the job's declared paths (overlay files, data, outputs dir, submodules) cannot be
+    used, or None. Checked at submit, before any build; the same function as client/rjob."""
+    run = job["run"]
+    files, data, out = run.get("files", []), list(job.get("data", {})), run.get("outputs", "outputs")
+    if not isinstance(files, list):
+        return "run.files must be a list"
+    subs = list((job.get("code") or {}).get("submodules", {}))
+    for what, paths in (("run.files", files), ("data", data), ("run.outputs", [out]), ("submodule", subs)):
+        for p in paths:
+            if not isinstance(p, str) or not RE_RELPATH.fullmatch(p) or any(len(x) > 255 for x in p.split("/")):
+                return (f"bad {what} path {ascii(p)}: use a relative path of letters, digits and ._/+=@,- "
+                        f"without .. (at most 400 characters)")
+    inputs = {}
+    for what, paths in (("run.files", dict.fromkeys(files)), ("data", data)):
+        for p in paths:
+            q = PurePosixPath(p)
+            if q == PurePosixPath("."):
+                return f"bad {what} path {p!r}: not a file"
+            if q in inputs:
+                return f"{what} path {p!r} is given twice"
+            inputs[q] = p
+    outputs = PurePosixPath(out)
+    for q, p in [*inputs.items(), (outputs, out)]:
+        for parent in ([q] if q is outputs else []) + list(q.parents):
+            if parent in inputs:
+                return f"path {p!r} conflicts with the input file {inputs[parent]!r}"
+    return None
+
+
 def validate_job(job: dict) -> None:
     if not isinstance(job.get("run", {}).get("argv"), list) or not job["run"]["argv"]:
         raise UserError("job.run.argv must be a non-empty list")
+    if why := path_error(job):
+        raise UserError(why)
     code = job.get("code")
     if code:
         mirror(code["repo"])
@@ -880,7 +942,12 @@ def cmd_manifest(job_id: str) -> None:
     st = job_state(d)
     items = read_json(d / "manifest.json") if st["state"] in TERMINAL else None
     if items is None:
-        items = write_manifest(d, job)
+        items, bad = write_manifest(d, job)
+    else:  # a manifest from a runner that did not check names yet may list bad ones
+        bad = [m["path"] for m in items if not output_name_ok(m["path"])]
+        items = [m for m in items if output_name_ok(m["path"])]
+    if bad and st["state"] in TERMINAL and "bad_outputs" not in st:
+        set_state(d, **bad_output_fields(bad))
     print(json.dumps(items))
 
 
@@ -894,9 +961,9 @@ def cmd_fetch(job_id: str) -> None:
     out = outputs_dir(d, read_json(d / "job.json"))
     if not out.is_dir():
         raise UserError("job has no outputs yet")
-    wanted = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]
+    wanted = [l for l in sys.stdin.read().split("\n") if l]
     for p in wanted:
-        if not RE_RELPATH.match(p) or not (out / p).is_file():
+        if not output_name_ok(p) or not (out / p).is_file():
             raise UserError(f"bad or missing output path {p}")
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz", compresslevel=1) as tar:
         if wanted:
@@ -904,7 +971,7 @@ def cmd_fetch(job_id: str) -> None:
                 tar.add(out / p, arcname=p, recursive=False)
         else:
             for p in sorted(out.rglob("*")):
-                if p.is_file() and not p.is_symlink():
+                if p.is_file() and not p.is_symlink() and output_name_ok(str(p.relative_to(out))):
                     tar.add(p, arcname=str(p.relative_to(out)), recursive=False)
 
 
@@ -1034,13 +1101,20 @@ def power_boot() -> None:
     tick()
 
 
-def cmd_cleanup(target: str, arg: str = "") -> None:
-    """cleanup job <id> | cleanup builds <days>  (builds unused for <days>, not in use)."""
+def cmd_cleanup(target: str, arg: str = "", force: str = "") -> None:
+    """cleanup job <id> [force] | cleanup builds <days>  (builds unused for <days>, not in use).
+    A job with output files rjob could not fetch is removed only with force."""
+    if force and (target != "job" or force != "force"):
+        raise UserError("usage: cleanup job <id> [force] | cleanup builds <days>")
     if target == "job":
         d = job_dir(arg)
         st = job_state(d)
         if st["state"] not in TERMINAL:
             raise UserError("job is not finished")
+        if st.get("bad_outputs") and not force:
+            raise UserError(f"{st['error']}; they exist only on this host, in "
+                            f"{outputs_dir(d, read_json(d / 'job.json')).relative_to(ROOT)}; "
+                            f"rjob cleanup job {arg} --force deletes them")
         with flock("scheduler"):  # the job and its idempotency key go together; the key is free again
             shutil.rmtree(d)
             key = st.get("idempotency_key")
@@ -1068,7 +1142,7 @@ def cmd_cleanup(target: str, arg: str = "") -> None:
                     subprocess.run(["git", "--git-dir", str(m), "worktree", "prune"], capture_output=True)
             print("removed", b.name, f"({repo})")
     else:
-        raise UserError("usage: cleanup job <id> | cleanup builds <days>")
+        raise UserError("usage: cleanup job <id> [force] | cleanup builds <days>")
 
 
 # --------------------------------------------------------------- dispatch
@@ -1079,7 +1153,7 @@ SSH_VERBS = {
     "submit": (cmd_submit, 0, 1), "find-key": (cmd_find_key, 1, 1), "status": (cmd_status, 1, 1), "logs": (cmd_logs, 1, 2),
     "list": (cmd_list, 0, 0), "cancel": (cmd_cancel, 1, 1), "manifest": (cmd_manifest, 1, 1),
     "provenance": (cmd_provenance, 1, 1), "fetch": (cmd_fetch, 1, 1), "info": (cmd_info, 0, 1),
-    "cleanup": (cmd_cleanup, 1, 2), "tick": (lambda: tick(), 0, 0),
+    "cleanup": (cmd_cleanup, 1, 3), "tick": (lambda: tick(), 0, 0),
     "hold": (cmd_hold, 1, 1), "request-stop": (cmd_request_stop, 0, 1),
 }
 INTERNAL_VERBS = {"_power-check": (power_check, 2, 2), "_power-abort": (power_abort, 0, 0),
