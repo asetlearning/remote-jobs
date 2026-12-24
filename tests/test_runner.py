@@ -8,6 +8,8 @@ Covers push (incl. submodule), build reuse, submit, queue/slots, wait, fetch
 upload and hostile commands; then multi-host: project file, placement by device
 and free capacity, recorded hosts, GPU id assignment and memory estimates.
 Each ssh alias gets its own host home (home-<alias>).  Run: python3 tests/test_runner.py
+[SECTION...], sections: lifecycle multi_host power start_on_submit nebius idempotency
+(default all; separate processes have separate scratch dirs, so they can run in parallel).
 """
 # Created by: Alex Myasnikov
 # Date: October 5, 2026
@@ -262,10 +264,35 @@ def multi_host():
           "job missing from the record is found on the project host that knows it")
     r = sh(*bare, "status", spill, cwd=TMP, check_rc=False,
            env={**{k: v for k, v in os.environ.items() if k != "RJOB_HOST"}, "RJOB_STATE": str(TMP / "empty-state")})
-    check(r.returncode != 0 and "unreachable mac" in r.stderr, "no record, no project: falls back to mac as before")
+    check(r.returncode == 75 and "unreachable mac" in r.stderr, "no record, no project: falls back to mac as before")
     r = sh(*bare, "status", "20990101-000000-abcdef", check_rc=False, cwd=proj,
            env={k: v for k, v in os.environ.items() if k != "RJOB_HOST"})
-    check(r.returncode != 0 and "no project host knows it" in r.stderr, "unknown job id asks for --host")
+    check(r.returncode == 75 and "no project host knows it (no answer from deadhost)" in r.stderr,
+          "unknown job id asks for --host; exit 75 while a host is silent")
+    r = rj("--project", str(cost), "status", "20990101-000000-abcdef", check_rc=False)
+    check(r.returncode == 6 and "no project host knows it;" in r.stderr, f"job unknown to every project host: exit 6 ({r.returncode})")
+    r = rj("status", "20990101-000000-abcdef", "--host", "gpux", check_rc=False)
+    check(r.returncode == 6 and "no such job" in r.stderr, f"job unknown to its host: exit 6 ({r.returncode})")
+    r = rj("--project", str(dead), "submit", str(spec("p-dead", "cpus = 1")), check_rc=False)
+    check(r.returncode == 75, f"submit with every host down: exit 75 ({r.returncode})")
+    r = rj("--project", str(dead), "submit", str(spec("p-dead", "cpus = 1")), "--dry-run", "--idempotency-key", "pd", check_rc=False)
+    check(r.returncode == 75 and "is new" not in r.stderr, f"keyed dry run with every host down: exit 75 ({r.returncode})")
+    r = rj(*cp, "submit", str(spec("p-3gpu-place", 'device = "cuda"\ngpus = 3')), "--dry-run", "--idempotency-key", "pg", check_rc=False)
+    check(r.returncode == 2, f"keyed dry run no host can ever run: exit 2 ({r.returncode})")
+    r = rj(*cp, "submit", str(spec("p-3gpu-place", 'device = "cuda"\ngpus = 3')), check_rc=False)
+    check(r.returncode == 2, f"submit no host can ever run: exit 2 ({r.returncode})")
+    r = rj("submit", str(spec("p-down", "cpus = 1")), "--host", "deadhost", check_rc=False)
+    check(r.returncode == 75, f"submit to an unreachable host: exit 75 ({r.returncode})")
+    broken = {"no run": 'name = "x"\n', "not toml": "[run\n", "bad cpus": '[resources]\ncpus = "many"\n[run]\nargv = ["true"]\n',
+              "missing overlay": '[run]\nargv = ["true"]\nfiles = ["nope"]\n',
+              "missing data": '[data]\n"a" = "nope.bin"\n[run]\nargv = ["true"]\n',
+              "missing repo": '[code]\npath = "/nonexistent/repo"\n[run]\nargv = ["true"]\n'}
+    for what, text in broken.items():
+        for extra in ([], ["--dry-run"], ["--idempotency-key", "broken"]):
+            r = rj("submit", str(write_spec(proj / "jobs/broken", text)), "--host", "deadhost", *extra, check_rc=False)
+            check(r.returncode == 2 and "Traceback" not in r.stderr, f"broken spec ({what}) {extra}: exit 2 before any host is asked ({r.returncode})")
+    r = rj("submit", str(proj / "nope.toml"), check_rc=False)
+    check(r.returncode == 2 and "Traceback" not in r.stderr, "missing job.toml: exit 2")
     rec_runs = [json.loads(l) for l in (TMP / "state/jobs.jsonl").read_text().splitlines() if spill in l][0]
     check(rec_runs["host"] == "gpux" and rec_runs["job"]["runs_dir"] == str(proj / "runs"),
           "record keeps host; runs_dir defaults from project file")
@@ -572,7 +599,7 @@ def rjob_power():
     jid = [json.loads(l)["id"] for l in (TMP / "state/jobs.jsonl").read_text().splitlines()
            if json.loads(l)["host"] == "pw"][-1]
     r = sh(*bare, "status", jid, env=env, check_rc=False)
-    check(r.returncode != 0 and "now STOPPED: rjob power start pw" in r.stderr,
+    check(r.returncode == 4 and "is a cloud host, now STOPPED: rjob power start pw" in r.stderr,
           "a command on a stopped cloud host says how to start it")
     rw = row()
     check(rw[1:4] == ["STOPPED", "0.55", "-"], f"power status of a stopped host {rw}")
@@ -600,12 +627,19 @@ def rjob_power():
     pconf.write_text(pconf.read_text() + "fail = true\n")
     r = rp("status", "pw")
     check(r.returncode == 0 and "error: fake provider failure" in r.stdout, "status reports a provider error")
+    down.touch()
+    for cmd in ("status", "fetch"):
+        r = sh(*bare, cmd, jid, env=env, check_rc=False)
+        check(r.returncode == 5, f"{cmd}: unreadable cloud state: exit 5 ({r.returncode})")
+    down.unlink()
+    r = rp("start", "pw")
+    check(r.returncode == 5, f"power start, unreadable cloud state: exit 5 ({r.returncode})")
     pconf.write_text(f'[hosts.pw]\nprovider = "../etc"\n')
     r = rp("start", "pw")
     check(r.returncode != 0 and "must name a module" in r.stderr, "provider names are plain module names")
     down.touch()
     r = sh(*bare, "status", jid, env=env, check_rc=False)
-    check(r.returncode != 0 and "unreachable pw" in r.stderr and "must name a module" not in r.stderr,
+    check(r.returncode == 75 and "unreachable pw" in r.stderr and "must name a module" not in r.stderr,
           "a broken power.toml does not hide the ssh error")
     down.unlink()
 
@@ -613,11 +647,15 @@ def rjob_power():
 def start_on_submit():
     """Part 3: placement counts a stopped on-demand host, and submit / fetch --start start it.
     Hosts: odmac (free, max_hours 2) and odcloud (on-demand, fake provider, boot hook)."""
+    import hashlib
     import io
     import re
     import tarfile
     import threading
     mac, home = TMP / "home-odmac", TMP / "home-odcloud"
+    status = TMP / "od-status.json"   # the watchdog's last word, from before this boot
+    status.write_text(json.dumps({"checked": "2026-01-01T00:00:00+0000", "decision": "stop sent"}))
+    os.environ["RJOB_AUTOSTOP_STATUS"] = str(status)
     setup_host(mac, "cpu_slots = 2\n")
     setup_host(home, "cpu_slots = 2\n")
     fake_state, down, marker = TMP / "od-fake.json", home / "DOWN", home / "rjob/power/stopping"
@@ -673,16 +711,23 @@ def start_on_submit():
     check(r.returncode == 0 and calls() == ["start"] and "starting" not in r.stderr, "a running on-demand host is used as is")
     cloud_stop()
     r = rj("status", jid)
-    check(r.returncode != 0 and "now STOPPED: rjob power start odcloud" in r.stderr and calls() == ["start"],
+    check(r.returncode == 4 and "now STOPPED: rjob power start odcloud" in r.stderr and calls() == ["start"],
           "status on a stopped host names the state and starts nothing")
     r = rj("fetch", jid)
-    check(r.returncode != 0 and calls() == ["start"], "fetch without --start starts nothing")
+    check(r.returncode == 4 and calls() == ["start"], "fetch without --start starts nothing, exit 4")
+    fake_state.write_text(json.dumps({**json.loads(fake_state.read_text()), "state": "STOPPING"}))
+    r = rj("status", jid)
+    check(r.returncode == 4 and "now STOPPING" in r.stderr, "status on a stopping host: exit 4")
+    cloud_stop()
     r = rj("fetch", jid, "--start")
     check(r.returncode == 0 and calls() == ["start", "start"] and (proj / "runs" / jid / "outputs/r.txt").read_text() == "ok",
           f"fetch --start starts the host and fetches {r.stderr[-300:]!r}")
     cloud_stop()
     r = rj("--host", "odcloud", "submit", spec("od-pin-ns", 1), "--no-start")
-    check(r.returncode != 0 and calls() == ["start", "start"], "a pinned stopped host with --no-start is not started")
+    check(r.returncode == 75 and calls() == ["start", "start"], "a pinned stopped host with --no-start is not started, exit 75")
+    r = rj("--host", "odcloud", "submit", spec("od-pin", 1), "--dry-run", "--idempotency-key", "od-dry")
+    check(r.returncode == 0 and "was not checked" in r.stderr and calls() == ["start", "start"],
+          f"keyed dry run on a stopped on-demand host passes with a note {r.stderr[-300:]!r}")
     r = rj("--host", "odcloud", "submit", spec("od-pin", 1))
     check(r.returncode == 0 and calls()[-1] == "start" and len(calls()) == 3, "a pinned stopped on-demand host is started")
     # autostop has set its marker and is about to stop the host: wait for the stop, start, submit
@@ -716,9 +761,58 @@ def start_on_submit():
     try:
         cl.submit_payload("odcloud", buf.getvalue(), False, 0.55)
         check(False, "an unmanaged host's refusal is not retried")
-    except SystemExit:
-        check(started == ["odcloud"], "an unmanaged host's refusal is not retried")
+    except SystemExit as exc:
+        check(started == ["odcloud"] and exc.code == 75, "an unmanaged host's refusal is not retried")
     marker.unlink()
+    # --strict-key: a stopped on-demand host is started and asked, never a reason to refuse
+    keys = TMP / "state/keys"
+    jobs_dir = home / "rjob/jobs"
+    n = len(calls())
+    r = rj("submit", spec("od-strict-cloud", 3), "--idempotency-key", "st-1")
+    sid = r.stdout.strip()
+    check(r.returncode == 0 and host_of(r) == "odcloud", f"keyed job on the cloud host {r.stderr[-200:]!r}")
+    wait_state_any(lambda *a: rj(*a, check_rc=True), sid, {"done"})
+    cloud_stop()
+    shutil.rmtree(keys)
+    r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key", "--dry-run")
+    check(r.returncode == 0 and "would start odcloud to ask it" in r.stderr and "is new" not in r.stderr
+          and "odcloud was not asked" in r.stderr and len(calls()) == n, "strict dry run starts nothing and does not call the key new")
+    r = rj("submit", spec("od-long", 3), "--idempotency-key", "st-2", "--strict-key", "--dry-run")
+    check(r.returncode == 0 and host_of(r) == "odcloud" and "is new" not in r.stderr and "odcloud was not asked" in r.stderr,
+          f"nor when the stopped host is the chosen one {r.stderr[-300:]!r}")
+    keys.mkdir(parents=True, exist_ok=True)
+    pin = keys / (hashlib.sha256(b"st-pin").hexdigest() + ".json")
+    pin.write_text(json.dumps({"key": "st-pin", "fingerprint": "", "host": "odcloud", "id": None}))
+    r = rj("submit", spec("od-long", 3), "--idempotency-key", "st-pin", "--dry-run")
+    check(r.returncode == 0 and "was not checked" in r.stderr and "is new" not in r.stderr and len(calls()) == n
+          and json.loads(pin.read_text())["id"] is None, f"dry run, pin without id, host off: not called new {r.stderr[-300:]!r}")
+    pin.unlink()
+    r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key", "--no-start")
+    check(r.returncode == 75 and len(calls()) == n and r.stdout == "", "strict with --no-start and a stopped host: exit 75")
+    r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key")
+    check(r.returncode == 0 and host_of(r) == "odmac" and len(calls()) == n + 1,
+          f"strict: the stopped host is started and asked, then the job goes to the free host {r.stderr[-300:]!r}")
+    cloud_stop()
+    shutil.rmtree(keys, ignore_errors=True)
+    before = sorted(p.name for p in jobs_dir.iterdir())
+    r = rj("submit", spec("od-strict-cloud", 3), "--idempotency-key", "st-1", "--strict-key")
+    check(r.returncode == 0 and r.stdout.strip() == sid and sorted(p.name for p in jobs_dir.iterdir()) == before,
+          f"strict: a lost pin's job is found on the stopped chosen host {r.stderr[-300:]!r}")
+    # the cloud host has the key, but placement (its hours no longer matter) would pick the free host
+    cloud_stop()
+    shutil.rmtree(keys, ignore_errors=True)
+    ptext = (proj / "rjob.toml").read_text()
+    (proj / "rjob.toml").write_text(ptext.replace("max_hours = 2\n", ""))
+    r = rj("submit", spec("od-strict-cloud", 3), "--idempotency-key", "st-1", "--strict-key")
+    check(r.returncode == 0 and r.stdout.strip() == sid, f"strict: found on a stopped host placement did not choose {r.stderr[-300:]!r}")
+    (proj / "rjob.toml").write_text(ptext + '[[hosts]]\nalias = "deadhost"\n')
+    cloud_stop()
+    n = len(calls())
+    r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-3", "--strict-key")
+    check(r.returncode == 75 and "deadhost" in r.stderr and len(calls()) == n, "strict: an unreachable host refuses before any start, exit 75")
+    r = rj("submit", spec("od-short", 1), "--strict-key")
+    check(r.returncode == 2, "--strict-key without a key: exit 2")
+    (proj / "rjob.toml").write_text(ptext)
     for bad in ('power = "always"\ndevices = ["cpu"]', 'power = "on-demand"'):
         (proj / "bad.toml").write_text(f'[[hosts]]\nalias = "x"\n{bad}\n')
         r = sh(sys.executable, str(REPO / "client/rjob"), "--project", str(proj / "bad.toml"), "hosts", check_rc=False)
@@ -1047,13 +1141,54 @@ def idempotency(main_repo):
     r = rj("submit", str(lone), "--host", "oldk")
     check(r.returncode == 0 and r.stdout.strip() in jobs_on("oldk"), "old runner: unkeyed submit works")
     r = rj("submit", str(lone), "--host", "oldk", "--idempotency-key", "old-1")
-    check(r.returncode != 0 and "re-run host/install.sh" in r.stderr and len(jobs_on("oldk")) == 1
+    check(r.returncode == 2 and "re-run host/install.sh" in r.stderr and len(jobs_on("oldk")) == 1
           and "old-1" not in pins(), "old runner: keyed submit refused, nothing queued, no pin")
+    real = r.stderr.splitlines()[-1]
+    r = rj("submit", str(lone), "--host", "oldk", "--idempotency-key", "old-1", "--dry-run")
+    check(r.returncode == 2 and r.stderr.splitlines()[-1] == real and "old-1" not in pins(),
+          f"old runner: keyed dry run fails with the submit's message ({r.returncode})")
+    for extra in ([], ["--dry-run"]):
+        r = rj("submit", str(lone), "--host", "deadhost", "--idempotency-key", "dead-1", *extra)
+        check(r.returncode == 75 and "retry later" in r.stderr and "dead-1" not in pins(),
+              f"unreachable host, keyed {extra}: exit 75, no pin ({r.returncode})")
+    pin_file("run-4").write_text(json.dumps({"key": "run-4", "fingerprint": "", "host": "deadhost", "id": None}))
+    r = rj("submit", str(sp), "--idempotency-key", "run-4", "--dry-run")
+    check(r.returncode == 75 and pins()["run-4"]["host"] == "deadhost", "dry run on an unreachable pinned host: exit 75, pin kept")
+    check("is new" not in r.stderr, "and does not call the key new")
+
+    # a submit that failed without a clear refusal leaves the pin; the dry run settles it
+    runner = TMP / "home-ib/rjob/bin/run_job.py"
+    text = runner.read_text()
+    crash = 'def cmd_submit(key: str = "") -> None:\n'
+    assert crash in text
+    runner.write_text(text.replace(crash, crash + '    raise RuntimeError("boom")\n'))
+    r = rj("submit", str(sp), "--idempotency-key", "run-5", "--host", "ib")
+    runner.write_text(text)
+    pin5 = pin_file("run-5").read_bytes()
+    check(r.returncode not in (0, 2) and json.loads(pin5)["id"] is None, f"runner crash: pin without an id stays ({r.returncode})")
+    dry5 = ("submit", str(sp), "--idempotency-key", "run-5", "--dry-run")
+    for extra in ([], ["--strict-key"]):
+        r = rj(*dry5, *extra)
+        check(r.returncode == 0 and "idempotency key run-5 is new" in r.stderr and pin_file("run-5").read_bytes() == pin5,
+              f"dry run after it {extra}: is new, pin unchanged ({r.returncode}) {r.stderr[-200:]}")
+    import fcntl
+    for key in ("run-5", "run-6"):  # with a pin, and before the other submit wrote one
+        with open(pin_file(key).with_suffix(".lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            r = rj("submit", str(sp), "--idempotency-key", key, "--dry-run", "--host", "ib")
+            check(r.returncode == 0 and "is in progress" in r.stderr and "is new" not in r.stderr,
+                  f"dry run during another submit of {key}: not called new {r.stderr[-200:]}")
+        r = rj("submit", str(sp), "--idempotency-key", key, "--dry-run", "--host", "ib")
+        check("is new" in r.stderr, f"{key}: called new once that submit has ended")
+    id5 = rj("submit", str(sp), "--idempotency-key", "run-5").stdout.strip()
+    pin_file("run-5").write_bytes(pin5)
+    r = rj(*dry5)
+    check(r.returncode == 0 and r.stdout.strip() == id5 and "is new" not in r.stderr and pin_file("run-5").read_bytes() == pin5,
+          "dry run, pin without id, job on the host: prints its id, pin unchanged")
+    rj("cancel", id5)
 
 
-def main():
-    setup_host()
-    main_repo, sub = setup_repos()
+def lifecycle(main_repo, sub):
     runs = TMP / "runs"
 
     # --- code job: push repo + submodule, build, overlay config, fetch
@@ -1210,12 +1345,20 @@ files = ["main.py"]
     info = json.loads(rjob("info").stdout)
     check(info["slots"]["cpu"] == 2 and "builds" in info, "info reports slots and builds")
     print(rjob("list").stdout)
-    multi_host()
-    autostop()
-    rjob_power()
-    start_on_submit()
-    nebius_setup_scripts()
-    idempotency(main_repo)
+
+
+def main():
+    setup_host()
+    main_repo, sub = setup_repos()
+    sections = {"lifecycle": lambda: lifecycle(main_repo, sub), "multi_host": multi_host,
+                "power": lambda: (autostop(), rjob_power()),   # rjob_power reuses autostop's host
+                "start_on_submit": start_on_submit, "nebius": nebius_setup_scripts,
+                "idempotency": lambda: idempotency(main_repo)}
+    names = sys.argv[1:] or list(sections)
+    if unknown := [n for n in names if n not in sections]:
+        sys.exit(f"unknown section {unknown}; have {list(sections)}")
+    for name in names:
+        sections[name]()
     print(f"\n{len(FAILS)} failures" if FAILS else "\nall checks passed")
     if not FAILS:
         shutil.rmtree(TMP, ignore_errors=True)

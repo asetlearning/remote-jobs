@@ -48,6 +48,24 @@ rjob cleanup job <id> | rjob cleanup builds 30
 - **Keys.** Letters, digits and `._:-`, first a letter or digit, at most 128 characters; unique per host (use UUIDs). `rjob cleanup job ID` frees the key.
 - **Old runners.** A keyed submit to a host whose `run_job.py` predates keys is refused before anything is sent: re-run `host/install.sh` there. Without a key nothing changes.
 
+- **Dry run.** With a key, `--dry-run` also asks the chosen host, as the real submit would: a runner without keys fails with exit 2, an unreachable host with exit 75. A stopped on-demand host is not started for this; a note says it was not checked. `idempotency key K is new` on stderr together with exit 0 means that no job was queued under the key. It is also printed when an earlier submit failed without a clear answer, once the host that submit went to says it has no such job. It is not printed while that host is off, or while another submit with the key is in progress on this VM (a note says so), or with `--strict-key` when a host was not asked. A dry run changes nothing; a submit with the same key waits until it ends.
+- **`--strict-key`.** Without a pin (the VM's state was lost), a stopped or unreachable host could hold the key's job, and by default the client only warns. With `--strict-key` it starts a stopped `power = "on-demand"` host and asks it, and exits 75 if a host can't be asked (unreachable, or stopped with `--no-start`). Starting a host costs money even when the job then runs elsewhere, so pass the flag on retries, not on the first submit.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | `wait`: the job ended, but not `done`; `fetch`: checksum mismatch; unexpected errors |
+| 2 | Usage, job spec or setup error (a missing file, a bad key, a runner that needs `install.sh`): retrying can't help |
+| 3 | Idempotency key already used with another spec |
+| 4 | The job's host is a cloud host that is stopped or stopping; its outputs are still on its disk (`rjob power start`, `rjob fetch ID --start`) |
+| 5 | The host does not answer and its cloud state could not be read (sign-in, network) |
+| 6 | No such job |
+| 75 | Try again later: ssh failure, host unreachable, stopping or not up yet |
+
+`submit` reports 4 and 5 as 75, so 75 is the only code on which to retry a submit (with the same key). It checks the job spec locally before it asks, starts or sends anything to a host. `capjob` has its own codes (below); its 75 means "killed, draft left".
+
 ## Local runs: `capjob` (memory cap + rjob fallback)
 
 Local runs on the VM go through `capjob`, so that a runaway job is killed instead of the desktop session or the agent terminals. On 2026-10-15/16 an unbounded 6-worker job got Maestri killed by the kernel OOM killer twice.
@@ -80,7 +98,7 @@ cost_per_hour = 2.5                     # optional: price of one host hour, defa
 ```
 
 - **Finding the project file:** `--project <dir|file>`, else `$RJOB_PROJECT`, else `project = "..."` in job.toml, else the nearest `rjob.toml` above job.toml (for other commands: above the current directory).
-- **Placing a new job:** `--host`, else `$RJOB_HOST`, else `host = "..."` in job.toml, else the first project host that can run the job's device, has enough GPUs in total and has room now (free GPU ids, CPU slots and memory, empty queue), else the capable host with the shortest queue. Hosts are queried in parallel with a light `info brief`; unreachable ones are skipped. `submit` prints `host: <alias> (<reason>)` on stderr; `--dry-run` places without submitting and reports `host: none` instead of failing when no host can take the job.
+- **Placing a new job:** `--host`, else `$RJOB_HOST`, else `host = "..."` in job.toml, else the first project host that can run the job's device, has enough GPUs in total and has room now (free GPU ids, CPU slots and memory, empty queue), else the capable host with the shortest queue. Hosts are queried in parallel with a light `info brief`; unreachable ones are skipped. `submit` prints `host: <alias> (<reason>)` on stderr; `--dry-run` places without submitting and reports `host: none` instead of failing when no host can take the job (with an idempotency key it fails as the real submit would: exit 2, or 75 if a host did not answer).
 - **Hour limits:** a job counts as `resources.timeout_hours` long (default 24, the host's default). `max_hours` is a preference, not a refusal: placement passes over a host whose `max_hours` is smaller while another capable host is reachable (even a busy one, which then queues the job), and says so in the reason. When no other capable host exists or answers (no other GPU host, the only project host, the others down), the limited host takes the job and the reason says so. The project's host list may change at any time; the rule is evaluated per submit. A pinned host (`--host`, `$RJOB_HOST`, `host = ...`) takes the job with a warning.
 - **Costs:** `cost_per_hour` (default 0) is the price of one hour on the host. `submit` prints `cost: <= X` (rate × `timeout_hours`, an upper bound) for paid hosts, and the local record keeps the rate. `rjob cost` prices each recorded job by the hours it held its host (start, build included, to finish; to now while running) and sums per host. Each job is charged the full host rate, so concurrent jobs on one host overstate the bill; the hosts' own invoices are the real cost.
 - **Without a project file** a new job goes, as before, to `--host`, else `$RJOB_HOST`, else `mac`.
@@ -139,7 +157,7 @@ Linux servers currently use the same native backend (per-SHA worktree + uv venv)
 
 ## Tests
 
-`python3 tests/test_runner.py` runs the full lifecycle without a real host. A fake `ssh` invokes the forced-command shim exactly as sshd would. The checks cover:
+`python3 tests/test_runner.py` runs the full lifecycle without a real host. Section names as arguments run only those (`lifecycle`, `multi_host`, `power`, `start_on_submit`, `nebius`, `idempotency`), so sections can run in parallel. A fake `ssh` invokes the forced-command shim exactly as sshd would. The checks cover:
 - push, including submodules;
 - build caching;
 - the overlay;
@@ -153,6 +171,7 @@ Linux servers currently use the same native backend (per-SHA worktree + uv venv)
 - autostop (with a fake provider): no stop while jobs run or queue, within the idle window, under a hold or a login; `request-stop`; submits refused while stopping; provider failures; boot restarts queued jobs; the Nebius provider's CLI arguments; the Nebius setup scripts (scoping, re-runs, key handling, least-privilege refusal) against a stub CLI;
 - `rjob power`: status, start (idempotent, waits for the runner), stop through the host, hold, the stopped-host hint, power.toml permissions; `vm/nebius-vm-setup.sh`.
 - Idempotency keys: one job per key (retry, concurrent submits, done or cancelled jobs), conflicts (exit 3), a retry finding the job on its first host when placement would pick another (pin, lost local state, crash before the answer), stopping hosts, hostile keys, dry runs, cleanup, branch-independent code specs, runners without keys, and no change without a key.
+- Exit codes: spec errors, unreachable and stopping hosts, stopped cloud hosts, unreadable cloud state, unknown jobs; `--strict-key`; keyed dry runs against old, stopped and unreachable hosts.
 - Start on submit: a stopped `power = "on-demand"` host is placed and started (not on a dry run or with `--no-start`), a pinned one too; a stopping host is started again after the stop; the `host is stopping` retry; stale stopping markers; `fetch --start`; stale autostop decisions after a boot.
 
 ## Security model
