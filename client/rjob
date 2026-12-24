@@ -633,8 +633,11 @@ def submit_on(a, spec_path: Path, spec: dict, proj: dict, host: str | None, why:
     if keyed and a.dry_run and managed and (cold or not a.no_start) and is_off(host):
         print(f"dry run: {host} is not running; whether its runner supports idempotency keys was not checked",
               file=sys.stderr)
-    elif keyed and keyed.ask_host(host, rate):  # the host already has the job
-        return
+    elif keyed:
+        if keyed.ask_host(host, rate):  # the host already has the job
+            return
+        if a.dry_run and not keyed.fresh:  # the key was sent to this host only, so its answer settles it
+            keyed.report_new()
     job, base = resolve_job(spec_path, spec, proj, host, a.dry_run)
     if a.dry_run:
         print(json.dumps(job, indent=2))
@@ -734,6 +737,7 @@ class KeyedSubmit:
         self.key, self.fingerprint, self.dry = key, fingerprint, dry
         self.spec_path, self.job = spec_path, job
         self.fresh = True   # no pin before this run: nothing of it was sent anywhere
+        self.busy = False   # dry run only: another submit holds the key's lock
         self.pin_path = STATE / "keys" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
 
     def pin(self) -> dict | None:
@@ -755,6 +759,15 @@ class KeyedSubmit:
         """The host queued nothing: forget the pin, so a retry places the job afresh."""
         if not self.dry:
             self.pin_path.unlink(missing_ok=True)
+
+    def report_new(self) -> None:
+        """Dry run: no job has the key. Callers read "is new" as "nothing was queued", so it is
+        not said while another submit may be about to queue the job."""
+        if self.busy:
+            print(f"dry run: another submit with idempotency key {self.key} is in progress; "
+                  f"ask again when it has ended", file=sys.stderr)
+        else:
+            print(f"dry run: idempotency key {self.key} is new", file=sys.stderr)
 
     def existing(self, host: str, job_id: str, fingerprint: str, state: str, rate: float) -> None:
         """The key already names a job: print its id, or refuse a different spec."""
@@ -812,14 +825,20 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
     files = {f: sha256(base / f) for f in job["run"]["files"]}
     ks = KeyedSubmit(key, spec_fingerprint(job, files), a.dry_run, spec_path, job)
     pinned, src = explicit_host(a, spec)
-    if a.dry_run:
-        lock = contextlib.nullcontext()
-    else:
+    lock_path = ks.pin_path.with_suffix(".lock")
+    if not a.dry_run:
         ks.pin_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(ks.pin_path.with_suffix(".lock"), "w")
-    with lock:
+        lock = open(lock_path, "w")
+    else:  # read-only: no lock file means that no submit has used the key
+        lock = open(lock_path) if lock_path.exists() else contextlib.nullcontext()
+    with lock as held:
         if not a.dry_run:
             fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent retries on this VM, one at a time
+        elif held:  # shared and kept to the end: no submit can start between the answer and "is new"
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                ks.busy = True
         pin = ks.pin()
         ks.fresh = pin is None
         if pin and pinned and pin["host"] != pinned:
@@ -846,15 +865,16 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
             print(f"warning: idempotency key {key} not checked on {'; '.join(f'{h}: {s}' for h, s in missed.items())}; "
                   f"a job under this key there would not be found", file=sys.stderr)
         host, why, cold = choose_host(a, spec, proj)
+        unasked = list(missed) if a.strict_key else []
         if a.strict_key:  # the chosen host is asked by submit_on, once it is up
             missed.pop(host, None)
             if found := ask_missed(a, proj, key, missed):
                 answer(*found)
                 return
-        if a.dry_run and a.strict_key and missed:  # callers read "is new" as "nothing was queued"
-            print(f"dry run: idempotency key {key} was not found, but {', '.join(missed)} was not asked", file=sys.stderr)
+        if a.dry_run and unasked:  # callers read "is new" as "nothing was queued"
+            print(f"dry run: idempotency key {key} was not found, but {', '.join(unasked)} was not asked", file=sys.stderr)
         elif a.dry_run:
-            print(f"dry run: idempotency key {key} is new", file=sys.stderr)
+            ks.report_new()
         elif host:
             ks.write_pin(host, None)
         submit_on(a, spec_path, spec, proj, host, why, cold, ks)
