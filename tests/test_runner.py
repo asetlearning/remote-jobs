@@ -647,6 +647,7 @@ def rjob_power():
 def start_on_submit():
     """Part 3: placement counts a stopped on-demand host, and submit / fetch --start start it.
     Hosts: odmac (free, max_hours 2) and odcloud (on-demand, fake provider, boot hook)."""
+    import hashlib
     import io
     import re
     import tarfile
@@ -776,6 +777,16 @@ def start_on_submit():
     r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key", "--dry-run")
     check(r.returncode == 0 and "would start odcloud to ask it" in r.stderr and "is new" not in r.stderr
           and "odcloud was not asked" in r.stderr and len(calls()) == n, "strict dry run starts nothing and does not call the key new")
+    r = rj("submit", spec("od-long", 3), "--idempotency-key", "st-2", "--strict-key", "--dry-run")
+    check(r.returncode == 0 and host_of(r) == "odcloud" and "is new" not in r.stderr and "odcloud was not asked" in r.stderr,
+          f"nor when the stopped host is the chosen one {r.stderr[-300:]!r}")
+    keys.mkdir(parents=True, exist_ok=True)
+    pin = keys / (hashlib.sha256(b"st-pin").hexdigest() + ".json")
+    pin.write_text(json.dumps({"key": "st-pin", "fingerprint": "", "host": "odcloud", "id": None}))
+    r = rj("submit", spec("od-long", 3), "--idempotency-key", "st-pin", "--dry-run")
+    check(r.returncode == 0 and "was not checked" in r.stderr and "is new" not in r.stderr and len(calls()) == n
+          and json.loads(pin.read_text())["id"] is None, f"dry run, pin without id, host off: not called new {r.stderr[-300:]!r}")
+    pin.unlink()
     r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key", "--no-start")
     check(r.returncode == 75 and len(calls()) == n and r.stdout == "", "strict with --no-start and a stopped host: exit 75")
     r = rj("submit", spec("od-short", 1), "--idempotency-key", "st-2", "--strict-key")
@@ -1143,6 +1154,38 @@ def idempotency(main_repo):
     pin_file("run-4").write_text(json.dumps({"key": "run-4", "fingerprint": "", "host": "deadhost", "id": None}))
     r = rj("submit", str(sp), "--idempotency-key", "run-4", "--dry-run")
     check(r.returncode == 75 and pins()["run-4"]["host"] == "deadhost", "dry run on an unreachable pinned host: exit 75, pin kept")
+    check("is new" not in r.stderr, "and does not call the key new")
+
+    # a submit that failed without a clear refusal leaves the pin; the dry run settles it
+    runner = TMP / "home-ib/rjob/bin/run_job.py"
+    text = runner.read_text()
+    crash = 'def cmd_submit(key: str = "") -> None:\n'
+    assert crash in text
+    runner.write_text(text.replace(crash, crash + '    raise RuntimeError("boom")\n'))
+    r = rj("submit", str(sp), "--idempotency-key", "run-5", "--host", "ib")
+    runner.write_text(text)
+    pin5 = pin_file("run-5").read_bytes()
+    check(r.returncode not in (0, 2) and json.loads(pin5)["id"] is None, f"runner crash: pin without an id stays ({r.returncode})")
+    dry5 = ("submit", str(sp), "--idempotency-key", "run-5", "--dry-run")
+    for extra in ([], ["--strict-key"]):
+        r = rj(*dry5, *extra)
+        check(r.returncode == 0 and "idempotency key run-5 is new" in r.stderr and pin_file("run-5").read_bytes() == pin5,
+              f"dry run after it {extra}: is new, pin unchanged ({r.returncode}) {r.stderr[-200:]}")
+    import fcntl
+    for key in ("run-5", "run-6"):  # with a pin, and before the other submit wrote one
+        with open(pin_file(key).with_suffix(".lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            r = rj("submit", str(sp), "--idempotency-key", key, "--dry-run", "--host", "ib")
+            check(r.returncode == 0 and "is in progress" in r.stderr and "is new" not in r.stderr,
+                  f"dry run during another submit of {key}: not called new {r.stderr[-200:]}")
+        r = rj("submit", str(sp), "--idempotency-key", key, "--dry-run", "--host", "ib")
+        check("is new" in r.stderr, f"{key}: called new once that submit has ended")
+    id5 = rj("submit", str(sp), "--idempotency-key", "run-5").stdout.strip()
+    pin_file("run-5").write_bytes(pin5)
+    r = rj(*dry5)
+    check(r.returncode == 0 and r.stdout.strip() == id5 and "is new" not in r.stderr and pin_file("run-5").read_bytes() == pin5,
+          "dry run, pin without id, job on the host: prints its id, pin unchanged")
+    rj("cancel", id5)
 
 
 def lifecycle(main_repo, sub):
