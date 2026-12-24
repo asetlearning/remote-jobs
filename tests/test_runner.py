@@ -1304,7 +1304,7 @@ files = ["main.py"]
     print(rjob("list").stdout)
 
 
-def paths():
+def paths(main_repo):
     """#24: declared paths are checked before anything is shipped or built, output names when the job ends."""
     import io, tarfile
     from importlib.machinery import SourceFileLoader
@@ -1337,6 +1337,8 @@ def paths():
     # client: refused before any host is asked (deadhost would exit 75)
     for what, text in {"outputs": '[run]\nargv = ["true"]\noutputs = "o|t"\n', "file": '[run]\nargv = ["true"]\nfiles = ["a b"]\n',
                        "data": '[data]\n"a b" = "job.toml"\n[run]\nargv = ["true"]\n',
+                       "repo name": f'[code]\npath = "{main_repo}"\nrepo = "a b"\n[run]\nargv = ["true"]\n',
+                       "submodule repo name": f'[code]\npath = "{main_repo}"\n[code.submodules."ext/sub"]\nrepo = "a/b"\n[run]\nargv = ["true"]\n',
                        "job.json": '[run]\nargv = ["true"]\nfiles = ["job.json"]\n', "argv": '[run]\nargv = []\n'}.items():
         s = write_spec(TMP / "jobs/badpath", text, {"a b": "", "job.json": "{}"})
         for extra in ([], ["--dry-run"], ["--dry-run", "--idempotency-key", "bp"]):
@@ -1419,7 +1421,7 @@ def main():
     sections = {"lifecycle": lambda: lifecycle(main_repo, sub), "multi_host": multi_host,
                 "power": lambda: (autostop(), rjob_power()),   # rjob_power reuses autostop's host
                 "start_on_submit": start_on_submit, "nebius": nebius_setup_scripts,
-                "idempotency": lambda: idempotency(main_repo), "paths": paths}
+                "idempotency": lambda: idempotency(main_repo), "paths": lambda: paths(main_repo)}
     names = sys.argv[1:] or list(sections)
     if unknown := [n for n in names if n not in sections]:
         sys.exit(f"unknown section {unknown}; have {list(sections)}")

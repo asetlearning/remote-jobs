@@ -103,6 +103,7 @@ POWER_POLL = float(os.environ.get("RJOB_POWER_POLL", 10))   # seconds between cl
 START_TIMEOUT = 600   # seconds from a start until the runner accepts jobs
 PROVIDERS = Path(__file__).resolve().parents[1] / "host/power"   # providers/ shared with the host watchdog
 RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (host/run_job.py has the same)
+RE_REPO = re.compile(r"^[A-Za-z0-9._-]{1,100}$")   # mirror names (host/run_job.py has the same)
 RE_RELPATH = re.compile(r"^(?!/)(?!.*(^|/)\.\.(/|$))[A-Za-z0-9._/+=@,-]{1,400}$")   # declared paths (host/run_job.py has the same)
 EXIT_CONFLICT = 3   # idempotency key already used with another spec: retrying cannot help
 EXIT_STOPPED = 4    # the job's host is a stopped (or stopping) cloud host
@@ -579,6 +580,10 @@ def check_spec(spec_path: Path, spec: dict, proj: dict, hash_data: bool) -> tupl
         job, base = resolve_job(spec_path, spec, proj, None, True, hash_data)
         if why := path_error(job):  # now with the submodules
             die(why)
+        code = job.get("code") or {}
+        for repo in ([code["repo"]] if code else []) + [s["repo"] for s in code.get("submodules", {}).values()]:
+            if not isinstance(repo, str) or not RE_REPO.fullmatch(repo):
+                die(f"bad repo name {ascii(repo)}: letters, digits and ._- only; set repo = ... in [code] or its submodule")
         return job, base
 
 
