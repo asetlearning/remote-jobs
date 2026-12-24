@@ -139,7 +139,9 @@ def submit(spec: Path) -> int:
     p = subprocess.run(["rjob", "submit", str(spec)], capture_output=True, text=True)
     sys.stderr.write(p.stderr)
     if p.returncode != 0:
-        say(f"rjob submit failed (exit {p.returncode}); fix {spec} and submit it by hand")
+        say(f"rjob submit failed (exit {p.returncode}); " + (
+            f"no host could take it now: run rjob submit {spec} again later" if p.returncode == 75  # rjob's EXIT_RETRY
+            else f"fix {spec} and submit it by hand"))
         return KILLED
     job_id = p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "?"
     say(f"submitted to rjob as {job_id}; follow with: rjob wait {job_id} && rjob fetch {job_id}")

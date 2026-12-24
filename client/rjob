@@ -2,7 +2,7 @@
 """rjob — run heavy jobs on a remote host from the agent VM.
 
     rjob [--host H] [--project P] COMMAND ...
-    rjob submit JOB.toml [--dry-run] [--no-start] [--idempotency-key KEY]
+    rjob submit JOB.toml [--dry-run] [--no-start] [--idempotency-key KEY [--strict-key]]
                                                    place, ship code + inputs, queue the job; prints job id
     rjob status ID | logs ID [N] | cancel ID | provenance ID
     rjob wait ID [--interval S]                    block until the job is finished; exit 0 iff done
@@ -46,7 +46,21 @@ with another spec is refused with exit 3. The key goes to the host with the job;
 client pins key -> host in ~/.local/state/rjob/keys/ before it submits, so a retry goes
 to the same host; without a pin it asks the reachable project hosts. Keys: letters,
 digits and ._:- (first a letter or digit), at most 128 chars, unique per host; a key
-is free again after `rjob cleanup job ID`. Hosts need a run_job.py with find-key.
+is free again after `rjob cleanup job ID`. Hosts need a run_job.py with find-key; a dry
+run with a key checks that too. --strict-key: never submit while a project host that may
+hold the key was not asked; a stopped on-demand host is started and asked, an
+unreachable one means exit 75. Meant for retries: the start costs money.
+Exit codes:
+    0   ok
+    1   wait: the job ended, but not "done"; fetch: checksum mismatch; unexpected errors
+    2   usage, job spec or setup error: retrying cannot help
+    3   idempotency key already used with another spec
+    4   the job's host is a cloud host that is stopped or stopping (rjob power start,
+        fetch --start); its outputs are still on its disk
+    5   the host does not answer and its cloud state could not be read (sign-in, network)
+    6   no such job
+    75  try again later: ssh failure, host unreachable, stopping or not up yet
+submit reports 4 and 5 as 75, so 75 is the only code on which to retry a submit.
 $RJOB_SSH overrides the ssh command (tests).
 Local record of submitted jobs: ~/.local/state/rjob/jobs.jsonl.
 Python 3.11+ standard library only.
@@ -89,6 +103,10 @@ START_TIMEOUT = 600   # seconds from a start until the runner accepts jobs
 PROVIDERS = Path(__file__).resolve().parents[1] / "host/power"   # providers/ shared with the host watchdog
 RE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")   # idempotency key (host/run_job.py has the same)
 EXIT_CONFLICT = 3   # idempotency key already used with another spec: retrying cannot help
+EXIT_STOPPED = 4    # the job's host is a stopped (or stopping) cloud host
+EXIT_CLOUD = 5      # the cloud state could not be read
+EXIT_NO_JOB = 6     # the host answers but does not have the job
+EXIT_RETRY = 75     # EX_TEMPFAIL: ssh failure, host unreachable, stopping or not up yet
 
 
 def die(msg: str, code: int = 2):
@@ -104,7 +122,15 @@ def ssh_cmd(host: str, words: list[str]) -> list[str]:
 
 
 def remote_failed(host: str, words: list[str], p) -> None:
-    msg = f"{words[0]} failed: {p.stderr.decode(errors='replace').strip()}"
+    err = p.stderr.decode(errors="replace").strip()
+    msg = f"{words[0]} failed: {err}"
+    code = p.returncode or 1
+    if code == 255 or code < 0:  # ssh itself failed
+        code = EXIT_RETRY   # below, the runner's own answers; ssh may print warnings before them
+    elif code == 2 and "\nerror: host is stopping" in "\n" + err:
+        code = EXIT_RETRY
+    elif code == 2 and "\nerror: no such job" in "\n" + err:
+        code = EXIT_NO_JOB
     try:  # a broken power.toml (which dies) must not hide or bury the real error
         with contextlib.redirect_stderr(io.StringIO()):
             managed = p.returncode == 255 and host in power_hosts(quiet=True)  # ssh could not connect
@@ -114,7 +140,11 @@ def remote_failed(host: str, words: list[str], p) -> None:
     if managed:
         msg += (f"\n{host} is a cloud host, now {state}: rjob power start {host} "
                 f"(or rjob fetch ID --start); rjob power status {host}")
-    die(msg, p.returncode or 1)
+        if state.startswith("error"):
+            code = EXIT_CLOUD
+        elif state in ("STOPPED", "STOPPING"):
+            code = EXIT_STOPPED
+    die(msg, code)
 
 
 def remote(host: str, words: list[str], stdin: bytes | None = None, check=True) -> bytes:
@@ -350,6 +380,7 @@ def place(proj: dict, res: dict, strict: bool = True,
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ask))) as ex:
         probed = dict(zip(ask, ex.map(lambda al: probe(proj, al), ask)))
     capable, cold = [], {}
+    later = False   # a host that cannot be judged now might take the job later
     for alias, (info, state) in probed.items():
         total_gpus = info.get("slots", {}).get("gpu", 0) if info else 0
         if state is not None:  # on-demand, devices declared; the GPU count is checked after the start
@@ -358,8 +389,10 @@ def place(proj: dict, res: dict, strict: bool = True,
                 cold[alias] = state
             else:
                 skipped.append(f"{alias}: {state.lower()} (--no-start)")
+                later = True
         elif info is None:
             skipped.append(f"{alias}: unreachable")
+            later = True
         elif not can_run(device, declared.get(alias) or info_devices(info)):
             skipped.append(f"{alias}: no {device}")
         elif gpus > total_gpus and not (device == "auto" and total_gpus == 0):
@@ -377,7 +410,7 @@ def place(proj: dict, res: dict, strict: bool = True,
     if not capable:
         if not strict:
             return None, f"no project host can run this job now{note}", False
-        die(f"no project host can run device={device} with gpus={gpus}{note}")
+        die(f"no project host can run device={device} with gpus={gpus}{note}", EXIT_RETRY if later else 2)
     warm = [(al, info) for al, info in capable if al not in cold]
     for alias, info in warm:
         if fits_now(info, res):
@@ -404,7 +437,8 @@ def choose_host(a, spec: dict, proj: dict) -> tuple[str | None, str, bool]:
         why = too_long(proj["hosts"][0], spec.get("resources", {}))
         return hosts[0], "only project host" + (f" ({why}, no other host)" if why else ""), False
     if hosts:
-        return place(proj, spec.get("resources", {}), strict=not a.dry_run, start=not a.no_start)
+        return place(proj, spec.get("resources", {}), start=not a.no_start,
+                     strict=not a.dry_run or a.idempotency_key is not None)
     return "mac", "default (no project file)", False
 
 
@@ -418,21 +452,25 @@ def job_host(a) -> str:
     if not hosts:
         return "mac"
 
-    def knows(h):
+    def ask(h):
         return subprocess.run(ssh_cmd(h, ["status", a.id]), stdin=subprocess.DEVNULL,
-                              capture_output=True).returncode == 0
+                              capture_output=True).returncode
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as ex:
-        found = [h for h, ok in zip(hosts, ex.map(knows, hosts)) if ok]
+        codes = dict(zip(hosts, ex.map(ask, hosts)))
+    found = [h for h, rc in codes.items() if rc == 0]
     if not found:
-        die(f"job {a.id} is not in {STATE / 'jobs.jsonl'} and no project host knows it; pass --host")
+        silent = [h for h, rc in codes.items() if rc != 2]   # 2: the runner answered "no such job"
+        die(f"job {a.id} is not in {STATE / 'jobs.jsonl'} and no project host knows it"
+            + (f" (no answer from {', '.join(silent)})" if silent else "") + "; pass --host",
+            EXIT_RETRY if silent else EXIT_NO_JOB)
     return found[0]
 
 
 # ------------------------------------------------------------------ commands
 
 def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str | None, dry: bool,
-                local: bool = False) -> tuple[dict, Path]:
-    """The job as the host will get it. dry: ship nothing; local (with dry): data refs are
+                hash_data: bool = False) -> tuple[dict, Path]:
+    """The job as the host will get it. dry: ship nothing; hash_data (with dry): data refs are
     the local files' sha256 instead of "dry-run", as a real submit would record them."""
     base = spec_path.parent
     job = {"name": spec.get("name", spec_path.stem), "resources": spec.get("resources", {}),
@@ -466,7 +504,7 @@ def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str | None, dry: 
     for dest, src in spec.get("data", {}).items():
         p = Path(os.path.expanduser(src))
         p = p if p.is_absolute() else (base / p)
-        data[dest] = (f"sha256:{sha256(p)}" if local else "dry-run") if dry else put_data(host, p)
+        data[dest] = (f"sha256:{sha256(p)}" if hash_data else "dry-run") if dry else put_data(host, p)
     if data:
         job["data"] = data
     runs = spec.get("runs_dir")
@@ -476,15 +514,54 @@ def resolve_job(spec_path: Path, spec: dict, proj: dict, host: str | None, dry: 
     return job, base
 
 
+@contextlib.contextmanager
+def spec_errors(spec_path: Path):
+    """What a broken job spec raises while it is read and resolved locally: exit 2, no traceback."""
+    try:
+        yield
+    except subprocess.CalledProcessError as exc:
+        die(f"{spec_path}: {shlex.join(map(str, exc.cmd))}: {(exc.stderr or '').strip()}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        die(f"{spec_path}: bad job spec: {type(exc).__name__}: {exc}")
+
+
+def check_spec(spec_path: Path, spec: dict, proj: dict, hash_data: bool) -> tuple[dict, Path]:
+    """Resolve the job locally, shipping nothing: a broken spec fails here, before any host
+    is asked, started or sent anything."""
+    with spec_errors(spec_path):
+        needs(spec.get("resources", {})), job_hours(spec.get("resources", {}))
+        for src in spec.get("data", {}).values():
+            p = Path(os.path.expanduser(src))
+            if not (p if p.is_absolute() else spec_path.parent / p).is_file():
+                die(f"data file {src} not found")
+        for f in spec["run"].get("files", []):
+            if not (spec_path.parent / f).is_file():
+                die(f"run.files entry {f} not found next to {spec_path}")
+        return resolve_job(spec_path, spec, proj, None, True, hash_data)
+
+
 def cmd_submit(a) -> None:
+    try:
+        run_submit(a)
+    except SystemExit as exc:  # one code for "retry this submit", whatever kept the host away
+        if exc.code in (EXIT_STOPPED, EXIT_CLOUD):
+            sys.exit(EXIT_RETRY)
+        raise
+
+
+def run_submit(a) -> None:
+    if a.strict_key and a.idempotency_key is None:
+        die("--strict-key needs --idempotency-key")
     spec_path = Path(a.spec)
     if spec_path.is_dir():
         spec_path = spec_path / "job.toml"
-    spec = tomllib.loads(spec_path.read_text())
-    proj = load_project(a.project, spec_path.parent, spec)
+    with spec_errors(spec_path):
+        spec = tomllib.loads(spec_path.read_text())
+        proj = load_project(a.project, spec_path.parent, spec)
     if a.idempotency_key is not None:
         keyed_submit(a, spec_path, spec, proj)
         return
+    check_spec(spec_path, spec, proj, False)
     host, why, cold = choose_host(a, spec, proj)
     submit_on(a, spec_path, spec, proj, host, why, cold)
 
@@ -506,7 +583,10 @@ def submit_on(a, spec_path: Path, spec: dict, proj: dict, host: str | None, why:
             die(f"{host} was started but cannot run this job: {why_not}; it stops itself when idle")
     elif cold:
         print(f"dry run: submit would start {host}", file=sys.stderr)
-    if keyed and not a.dry_run and keyed.ask_host(host, rate):  # the host already has the job
+    if keyed and a.dry_run and managed and (cold or not a.no_start) and is_off(host):
+        print(f"dry run: {host} is not running; whether its runner supports idempotency keys was not checked",
+              file=sys.stderr)
+    elif keyed and keyed.ask_host(host, rate):  # the host already has the job
         return
     job, base = resolve_job(spec_path, spec, proj, host, a.dry_run)
     if a.dry_run:
@@ -519,8 +599,6 @@ def submit_on(a, spec_path: Path, spec: dict, proj: dict, host: str | None, why:
         info.size = len(raw)
         tar.addfile(info, io.BytesIO(raw))
         for f in job["run"]["files"]:
-            if not (base / f).is_file():
-                die(f"run.files entry {f} not found next to {spec_path}")
             tar.add(base / f, arcname=f, recursive=False)
     if keyed:
         job_id = submit_payload(host, buf.getvalue(), managed, rate, keyed.key, keyed.refused)
@@ -657,7 +735,8 @@ class KeyedSubmit:
         if status == "unreachable":
             if self.fresh:
                 self.refused()
-            die(f"cannot ask {host} for idempotency key {self.key}; nothing submitted, retry later")
+            die(f"cannot ask {host} for idempotency key {self.key}; nothing submitted, retry later",
+                EXIT_RETRY)
         if status == "found":
             self.existing(host, rec["id"], rec.get("fingerprint", ""), rec.get("state", "?"), rate)
             return True
@@ -682,12 +761,8 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
     key = a.idempotency_key
     if not RE_KEY.match(key):
         die("--idempotency-key: letters, digits and ._:- (first a letter or digit), at most 128 chars")
-    job, base = resolve_job(spec_path, spec, proj, None, True, local=True)  # ships nothing
-    files = {}
-    for f in job["run"]["files"]:
-        if not (base / f).is_file():
-            die(f"run.files entry {f} not found next to {spec_path}")
-        files[f] = sha256(base / f)
+    job, base = check_spec(spec_path, spec, proj, True)
+    files = {f: sha256(base / f) for f in job["run"]["files"]}
     ks = KeyedSubmit(key, spec_fingerprint(job, files), a.dry_run, spec_path, job)
     pinned, src = explicit_host(a, spec)
     if a.dry_run:
@@ -709,15 +784,26 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
         if pin:  # sent before, answer lost: only that host may have it
             submit_on(a, spec_path, spec, proj, pin["host"], "idempotency key sent there before", False, ks)
             return
-        found = probe_key(proj, key, pinned)
-        if found:
-            host, rec = found
+
+        def answer(host: str, rec: dict) -> None:
             if pinned and host != pinned:
                 die(f"idempotency key {key} is job {rec['id']} on {host}; {src} names {pinned}")
             rate = float(host_entry(proj, host).get("cost_per_hour", 0))
             ks.existing(host, rec["id"], rec.get("fingerprint", ""), rec.get("state", "?"), rate)
+
+        found, missed = probe_key(proj, key, pinned)
+        if found:
+            answer(*found)
             return
+        if missed and not a.strict_key:
+            print(f"warning: idempotency key {key} not checked on {'; '.join(f'{h}: {s}' for h, s in missed.items())}; "
+                  f"a job under this key there would not be found", file=sys.stderr)
         host, why, cold = choose_host(a, spec, proj)
+        if a.strict_key:  # the chosen host is asked by submit_on, once it is up
+            missed.pop(host, None)
+            if found := ask_missed(a, proj, key, missed):
+                answer(*found)
+                return
         if a.dry_run:
             print(f"dry run: idempotency key {key} is new", file=sys.stderr)
         elif host:
@@ -725,9 +811,38 @@ def keyed_submit(a, spec_path: Path, spec: dict, proj: dict) -> None:
         submit_on(a, spec_path, spec, proj, host, why, cold, ks)
 
 
-def probe_key(proj: dict, key: str, pinned: str | None) -> tuple[str, dict] | None:
-    """(host, record) of the project host (or pinned host) that has the key. Stopped
-    on-demand hosts are not started for this; they and unreachable hosts are named."""
+def is_off(host: str) -> bool:
+    """The cloud says the host is not running (an unreadable state does not count as off)."""
+    state = provider_state(host)
+    return state != "RUNNING" and not state.startswith("error")
+
+
+def ask_missed(a, proj: dict, key: str, missed: dict) -> tuple[str, dict] | None:
+    """--strict-key: settle the hosts probe_key could not ask. Stopped on-demand hosts are
+    started and asked; one that cannot be asked refuses the submit with the retry code."""
+    off = [h for h, s in missed.items() if s != "unreachable"]
+    silent = [h for h in missed if h not in off or a.no_start]
+    if silent:  # before anything is started
+        die(f"--strict-key: idempotency key {key} not checked on {', '.join(silent)}; nothing submitted, "
+            f"retry later", EXIT_RETRY)
+    for h in off:
+        if a.dry_run:
+            print(f"dry run: --strict-key would start {h} to ask it for the key", file=sys.stderr)
+            continue
+        print(f"--strict-key: {h} may have the key; starting it to ask", file=sys.stderr)
+        power_start(h, float(host_entry(proj, h).get("cost_per_hour", 0)), True, START_TIMEOUT)
+        status, rec = find_key(h, key)
+        if status == "found":
+            return h, rec
+        if status == "unreachable":
+            die(f"--strict-key: cannot ask {h} for idempotency key {key}; nothing submitted, retry later", EXIT_RETRY)
+    return None
+
+
+def probe_key(proj: dict, key: str, pinned: str | None) -> tuple[tuple[str, dict] | None, dict]:
+    """((host, record) of the project host (or pinned host) that has the key or None,
+    {host: why} of the hosts that were not asked: unreachable, or stopped on-demand
+    hosts, which are not started for this)."""
     hosts = list(dict.fromkeys(([pinned] if pinned else []) + project_hosts(proj))) or ["mac"]
 
     def ask(h):
@@ -738,12 +853,8 @@ def probe_key(proj: dict, key: str, pinned: str | None) -> tuple[str, dict] | No
         answers = dict(zip(hosts, ex.map(ask, hosts)))
     for h, (status, rec) in answers.items():
         if status == "found":
-            return h, rec
-    missed = [f"{h}: {s}" for h, (s, _) in answers.items() if s not in ("none", "unsupported", "found")]
-    if missed:
-        print(f"warning: idempotency key {key} not checked on {'; '.join(missed)}; "
-              f"a job under this key there would not be found", file=sys.stderr)
-    return None
+            return (h, rec), {}
+    return None, {h: s for h, (s, _) in answers.items() if s not in ("none", "unsupported")}
 
 
 def local_record(job_id: str) -> dict:
@@ -771,15 +882,17 @@ def fetch_stream(host: str, job_id: str, paths: list[str], out: Path) -> None:
     """Stream the host's tar.gz straight to disk; never hold a batch in memory (VM has ~3 GB)."""
     proc = subprocess.Popen(ssh_cmd(host, ["fetch", job_id]), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    proc.stdin.write("\n".join(paths).encode())
-    proc.stdin.close()
+    with contextlib.suppress(BrokenPipeError):  # ssh already failed: reported below
+        proc.stdin.write("\n".join(paths).encode())
+    with contextlib.suppress(BrokenPipeError):
+        proc.stdin.close()
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
             tar.extractall(out, filter="data")
     finally:
-        err = proc.stderr.read().decode(errors="replace").strip()
+        err = proc.stderr.read()
         if proc.wait() != 0:
-            die(f"fetch failed: {err}", proc.returncode or 1)
+            remote_failed(host, ["fetch"], subprocess.CompletedProcess([], proc.returncode, b"", err))
 
 
 def cmd_fetch(a) -> None:
@@ -996,13 +1109,13 @@ def power_start(alias: str, rate: float, wait: bool, timeout: float) -> None:
             try:
                 state = mod.state(cfg)
             except Exception as exc:
-                die(f"{alias}: cannot read the cloud state: {exc}")
+                die(f"{alias}: cannot read the cloud state: {exc}", EXIT_CLOUD)
             if state == "STOPPED":
                 print(f"starting {alias}" + (f" ({rate:g}/h)" if rate else ""), file=sys.stderr)
                 try:
                     mod.start(cfg)
                 except Exception as exc:
-                    die(f"{alias}: start failed: {exc}")
+                    die(f"{alias}: start failed: {exc}", EXIT_RETRY)
                 acted = True
                 break
             stopping = state == "STOPPING"
@@ -1015,7 +1128,7 @@ def power_start(alias: str, rate: float, wait: bool, timeout: float) -> None:
                 acted = True
                 break
             if not stopping or time.time() - t0 > timeout:
-                die(f"{alias}: cloud state {state}{' (stopping)' if stopping else ''}; not starting it")
+                die(f"{alias}: cloud state {state}{' (stopping)' if stopping else ''}; not starting it", EXIT_RETRY)
             if not acted:
                 print(f"{alias} is stopping; starting it again once it has stopped", file=sys.stderr)
                 acted = True
@@ -1031,7 +1144,8 @@ def power_start(alias: str, rate: float, wait: bool, timeout: float) -> None:
         if left <= 0:
             why = ("its runner still marks it stopping: check rjob-boot.service on the host" if info
                    else "its runner does not answer")
-            die(f"{alias} not ready {timeout:.0f} s after the start: {why}; rjob power status {alias}")
+            die(f"{alias} not ready {timeout:.0f} s after the start: {why}; rjob power status {alias}",
+                EXIT_RETRY)
         time.sleep(min(POWER_POLL, max(1, left)))
     print(f"{alias} is up ({time.time() - t0:.0f} s)" if acted else f"{alias} is running", file=sys.stderr)
 
@@ -1087,6 +1201,9 @@ def main() -> None:
     p.add_argument("--no-start", action="store_true", help="never start a stopped on-demand host")
     p.add_argument("--idempotency-key", metavar="KEY",
                    help="a retry with the same key and spec returns the existing job; another spec: exit 3")
+    p.add_argument("--strict-key", action="store_true",
+                   help="with a key: ask every project host first, starting stopped on-demand hosts; "
+                        "exit 75 if one cannot be asked (for retries)")
     p.set_defaults(fn=cmd_submit)
     for name in ("status", "cancel", "provenance", "manifest"):
         p = sp.add_parser(name); p.add_argument("id"); p.set_defaults(fn=passthrough([name, "$id"], by_id=True))
